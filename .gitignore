@@ -1,0 +1,16 @@
+# Database configuration
+config.php
+.env
+.env.*
+
+# IDE files
+.vscode/
+.idea/
+
+# Temporary files
+*.log
+*.tmp
+
+# Operating system
+.DS_Store
+Thumbs.db
