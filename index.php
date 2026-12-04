@@ -343,6 +343,13 @@ $prefixToRemove = isset($_POST['prefix']) && is_string($_POST['prefix'])
 $output = '';
 $errorMessage = '';
 
+/* Eksempel på config.php (vises kun for godkendte IP-adresser). */
+$configExample = null;
+if ($isAuthorized) {
+    $example = @file_get_contents(__DIR__ . '/config_eksempel.txt');
+    $configExample = $example === false ? null : $example;
+}
+
 if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['generate'])) {
     if (!$selectedTables) {
         $errorMessage = 'Vælg mindst én tabel.';
@@ -644,6 +651,19 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
     </form>
     <?php endif; ?>
 
+    <section class="card">
+        <h2>Eksempel på config.php</h2>
+        <?php if ($configExample === null): ?>
+            <p class="muted">Filen config_eksempel.txt blev ikke fundet i admin-mappen.</p>
+        <?php else: ?>
+            <p class="muted">Sådan ser config.php ud. Den rigtige config.php ligger kun på serveren og er ikke med i git.</p>
+            <div class="actions">
+                <button type="button" class="copy-btn" data-target="configExample">Kopiér til Claude</button>
+            </div>
+            <textarea id="configExample" readonly spellcheck="false" style="min-height:260px"><?= h($configExample) ?></textarea>
+        <?php endif; ?>
+    </section>
+
     <form method="post" class="card">
         <h2>MySQL – vælg tabeller</h2>
         <p class="muted">Vælg de tabeller, som Claude skal arbejde med.</p>
@@ -679,7 +699,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         <?php if ($output !== ''): ?>
             <h2 style="margin-top:24px">Resultat – ren tekst</h2>
             <div class="actions">
-                <button type="button" id="copyOutput">Kopiér til Claude</button>
+                <button type="button" class="copy-btn" data-target="result">Kopiér til Claude</button>
             </div>
             <textarea id="result" readonly spellcheck="false"><?= h($output) ?></textarea>
             <p class="muted">Kopier hele teksten og indsæt den i Claude.</p>
@@ -705,18 +725,19 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
     });
     checkboxes().forEach(cb => cb.addEventListener('change', updateCount));
 
-    document.getElementById('copyOutput')?.addEventListener('click', async () => {
-        const result = document.getElementById('result');
+    document.querySelectorAll('.copy-btn').forEach(btn => btn.addEventListener('click', async () => {
+        const target = document.getElementById(btn.dataset.target);
+        if (!target) return;
         try {
-            await navigator.clipboard.writeText(result.value);
-            document.getElementById('copyOutput').textContent = 'Kopieret!';
+            await navigator.clipboard.writeText(target.value);
         } catch (e) {
-            result.focus();
-            result.select();
+            target.focus();
+            target.select();
             document.execCommand('copy');
-            document.getElementById('copyOutput').textContent = 'Kopieret!';
         }
-    });
+        btn.textContent = 'Kopieret!';
+        setTimeout(() => { btn.textContent = 'Kopiér til Claude'; }, 2000);
+    }));
 
     /* Udeladelser: indhold under en markeret folder er dækket af folderen. */
     const tree = document.getElementById('tree');
