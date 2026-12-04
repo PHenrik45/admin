@@ -1,9 +1,31 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__ . '/deploy_lib.php';
+
 function h(string $value): string
 {
     return htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+}
+
+function quote_identifier(string $name): string
+{
+    return '`' . str_replace('`', '``', $name) . '`';
+}
+
+session_start();
+if (empty($_SESSION['csrf'])) {
+    $_SESSION['csrf'] = bin2hex(random_bytes(32));
+}
+$csrfToken = (string)$_SESSION['csrf'];
+
+$selfUrl = strtok($_SERVER['REQUEST_URI'] ?? ($_SERVER['SCRIPT_NAME'] ?? ''), '?') ?: '';
+
+function redirect_with_flash(string $url, string $type, string $text, array $query = []): void
+{
+    $_SESSION['flash'] = ['type' => $type, 'text' => $text];
+    header('Location: ' . $url . ($query ? '?' . http_build_query($query) : ''), true, 303);
+    exit;
 }
 
 /* config.php returnerer et array (se config_eksempel.txt). */
@@ -33,56 +55,260 @@ if (is_array($db) && isset($db['host'], $db['user'], $db['database'])) {
     }
 }
 
-/* Faktisk tabelnavn for IP-allowlisten slås op via synonymet 'IP'. */
-$ipTableName = $config['tables']['IP'] ?? 'BudgetIP';
+/* Faktiske tabelnavne slås op via synonymer i $config['tables']. */
+$ipTableName = (string)($config['tables']['IP'] ?? 'BudgetIP');
+$deployTableName = (string)($config['tables']['Deploy'] ?? 'Deploy');
 
 /*
- * Siden ligger nu i undermappen /admin, så oversigten laves over
- * forældremappen (fx /Web) i stedet for siden egen mappe.
+ * Siden ligger i /Web/admin. Testmiljøer = undermapper i /Web,
+ * produktionsmiljøer = undermapper i /Prod (søskende til /Web).
+ * Kan overstyres med $config['paths']['test'] og $config['paths']['prod'].
  */
 $adminFolder = basename(__DIR__);
-$webRoot = dirname(__DIR__);
+$webRoot = (string)($config['paths']['test'] ?? dirname(__DIR__));
+$prodRoot = (string)($config['paths']['prod'] ?? dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'Prod');
 
-$scriptDir = str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/admin/index.php'));
+$scriptDir = str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/Web/admin/index.php'));
 $webUrl = rtrim(str_replace('\\', '/', dirname($scriptDir)), '/');
+$prodUrl = rtrim(str_replace('\\', '/', dirname($webUrl === '' ? '/' : $webUrl)), '/') . '/Prod';
 if ($webUrl === '') {
     $webUrl = '/';
 }
 
-$websites = [];
-$entries = @scandir($webRoot);
-if ($entries !== false) {
-    foreach ($entries as $entry) {
-        if ($entry === '.' || $entry === '..' || str_starts_with($entry, '.')) {
-            continue;
-        }
-        $fullPath = $webRoot . DIRECTORY_SEPARATOR . $entry;
-        if (is_dir($fullPath) && $entry !== 'vendor' && $entry !== $adminFolder) {
-            $websites[] = $entry;
-        }
-    }
-}
-natcasesort($websites);
-$websites = array_values($websites);
+$websites = array_values(array_filter(
+    deploy_list_dirs($webRoot),
+    static fn(string $d): bool => $d !== 'vendor' && $d !== $adminFolder
+));
 
 /*
  * IP allowlist: only IP addresses present in the table mapped as
- * $config['tables']['IP'] can access database/table information.
+ * $config['tables']['IP'] can access database/table information and deploy.
  * On any DB/check error, fail closed and keep website shortcuts visible only.
  */
 $isAuthorized = false;
 $visitorIp = $_SERVER['REMOTE_ADDR'] ?? '';
 
-if ($pdo instanceof PDO && is_string($ipTableName) && $ipTableName !== '' && filter_var($visitorIp, FILTER_VALIDATE_IP)) {
+if ($pdo instanceof PDO && $ipTableName !== '' && filter_var($visitorIp, FILTER_VALIDATE_IP)) {
     try {
-        $ipTable = '`' . str_replace('`', '``', $ipTableName) . '`';
-        $ipCheck = $pdo->prepare("SELECT 1 FROM {$ipTable} WHERE IP = :ip LIMIT 1");
+        $ipCheck = $pdo->prepare('SELECT 1 FROM ' . quote_identifier($ipTableName) . ' WHERE IP = :ip LIMIT 1');
         $ipCheck->execute([':ip' => $visitorIp]);
         $isAuthorized = (bool)$ipCheck->fetchColumn();
     } catch (Throwable $e) {
         $isAuthorized = false;
     }
 }
+
+/* ------------------------------------------------------------------ */
+/* Deploy-tabellen                                                     */
+/* ------------------------------------------------------------------ */
+
+$deployAvailable = false;
+$deployRows = [];
+$deployError = '';
+
+$loadDeployRows = static function () use (&$pdo, $deployTableName): array {
+    $stmt = $pdo->query(
+        'SELECT ID, Beskrivelse, Projektnavn, EkskluderFiler, EkskluderFoldere FROM '
+        . quote_identifier($deployTableName) . ' ORDER BY Projektnavn'
+    );
+    $rows = [];
+    foreach ($stmt->fetchAll() as $row) {
+        $row['ID'] = (int)$row['ID'];
+        $row['Projektnavn'] = trim((string)$row['Projektnavn']);
+        $rows[$row['ID']] = $row;
+    }
+    return $rows;
+};
+
+if ($isAuthorized) {
+    try {
+        $deployRows = $loadDeployRows();
+        $deployAvailable = true;
+    } catch (Throwable $e) {
+        $deployError = 'Deploy-tabellen "' . $deployTableName . '" kunne ikke læses.';
+    }
+}
+
+/* Projekter der findes i både Web og Prod, men ikke er registreret endnu. */
+$registeredNames = array_map(static fn(array $r): string => $r['Projektnavn'], $deployRows);
+$prodDirs = deploy_list_dirs($prodRoot);
+$suggestions = array_values(array_filter(
+    array_intersect($websites, $prodDirs),
+    static fn(string $d): bool => !in_array($d, $registeredNames, true)
+));
+
+/* ------------------------------------------------------------------ */
+/* POST-handlinger (kræver IP-adgang og gyldig CSRF-token)             */
+/* ------------------------------------------------------------------ */
+
+$action = $_POST['action'] ?? '';
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '') {
+    if (!$isAuthorized || !$deployAvailable) {
+        http_response_code(403);
+        exit('Adgang nægtet.');
+    }
+    if (!is_string($_POST['csrf'] ?? null) || !hash_equals($csrfToken, $_POST['csrf'])) {
+        redirect_with_flash($selfUrl, 'error', 'Formularen er udløbet. Prøv igen.');
+    }
+
+    $id = (int)($_POST['id'] ?? 0);
+    $row = $deployRows[$id] ?? null;
+    $table = quote_identifier($deployTableName);
+
+    try {
+        switch ($action) {
+            case 'deploy_add':
+                $name = is_string($_POST['projektnavn'] ?? null) ? $_POST['projektnavn'] : '';
+                $description = is_string($_POST['beskrivelse'] ?? null) ? trim($_POST['beskrivelse']) : '';
+                if (!in_array($name, $suggestions, true)) {
+                    redirect_with_flash($selfUrl, 'error', 'Projektet findes ikke i både Web og Prod, eller er allerede registreret.');
+                }
+                $stmt = $pdo->prepare(
+                    "INSERT INTO {$table} (Beskrivelse, Projektnavn, EkskluderFiler, EkskluderFoldere)
+                     VALUES (:b, :p, :f, :d)"
+                );
+                $stmt->execute([
+                    ':b' => $description,
+                    ':p' => $name,
+                    ':f' => deploy_format_list(DEPLOY_FORCED_FILES),
+                    ':d' => '',
+                ]);
+                redirect_with_flash($selfUrl, 'ok', "Projektet {$name} er tilføjet.");
+
+            case 'deploy_remove':
+                if ($row === null) {
+                    redirect_with_flash($selfUrl, 'error', 'Linjen findes ikke.');
+                }
+                $pdo->prepare("DELETE FROM {$table} WHERE ID = :id")->execute([':id' => $id]);
+                redirect_with_flash($selfUrl, 'ok', "Projektet {$row['Projektnavn']} er fjernet fra deploy-listen. Ingen filer er slettet.");
+
+            case 'deploy_save_excludes':
+                if ($row === null) {
+                    redirect_with_flash($selfUrl, 'error', 'Linjen findes ikke.');
+                }
+                $files = array_filter((array)($_POST['files'] ?? []), 'is_string');
+                $folders = array_filter((array)($_POST['folders'] ?? []), 'is_string');
+                $folderList = deploy_parse_list(implode("\n", $folders));
+                // Filer under en udeladt folder er allerede dækket af folderen.
+                $fileList = array_filter(
+                    deploy_excluded_files(implode("\n", $files)),
+                    static fn(string $f): bool => in_array($f, DEPLOY_FORCED_FILES, true)
+                        || !deploy_is_excluded($f, false, [], $folderList)
+                );
+                $pdo->prepare("UPDATE {$table} SET EkskluderFiler = :f, EkskluderFoldere = :d WHERE ID = :id")
+                    ->execute([
+                        ':f' => deploy_format_list($fileList),
+                        ':d' => deploy_format_list($folderList),
+                        ':id' => $id,
+                    ]);
+                redirect_with_flash($selfUrl, 'ok', "Udeladelser for {$row['Projektnavn']} er gemt.");
+
+            case 'deploy_run':
+                if ($row === null) {
+                    redirect_with_flash($selfUrl, 'error', 'Linjen findes ikke.');
+                }
+                $name = $row['Projektnavn'];
+                $testDir = deploy_project_dir($webRoot, $name);
+                $prodDir = deploy_project_dir($prodRoot, $name);
+                if ($testDir === null || $prodDir === null) {
+                    redirect_with_flash($selfUrl, 'error', "{$name} findes ikke i både Web og Prod.");
+                }
+                @set_time_limit(300);
+                $files = deploy_excluded_files($row['EkskluderFiler']);
+                $folders = deploy_parse_list($row['EkskluderFoldere']);
+                $changes = deploy_diff($testDir, $prodDir, $files, $folders);
+                if (!$changes) {
+                    redirect_with_flash($selfUrl, 'ok', "{$name}: ingen forskelle – intet at deploye.");
+                }
+                $result = deploy_copy($testDir, $prodDir, $changes);
+                if ($result['errors']) {
+                    $shown = array_slice($result['errors'], 0, 10);
+                    $more = count($result['errors']) - count($shown);
+                    redirect_with_flash(
+                        $selfUrl,
+                        'error',
+                        "{$name}: {$result['copied']} af " . count($changes) . " filer kopieret. Fejl:\n"
+                        . implode("\n", $shown) . ($more > 0 ? "\n… og {$more} mere" : '')
+                    );
+                }
+                redirect_with_flash($selfUrl, 'ok', "{$name} er deployet: {$result['copied']} filer kopieret til produktion.");
+
+            default:
+                redirect_with_flash($selfUrl, 'error', 'Ukendt handling.');
+        }
+    } catch (Throwable $e) {
+        redirect_with_flash($selfUrl, 'error', 'Handlingen fejlede: ' . $e->getMessage());
+    }
+}
+
+$flash = $_SESSION['flash'] ?? null;
+unset($_SESSION['flash']);
+
+/* Status (forskelle mellem test og prod) for hvert registreret projekt. */
+$deployStatus = [];
+if ($deployAvailable) {
+    foreach ($deployRows as $row) {
+        $name = $row['Projektnavn'];
+        $status = ['row' => $row, 'changes' => [], 'error' => ''];
+        $testDir = deploy_project_dir($webRoot, $name);
+        $prodDir = deploy_project_dir($prodRoot, $name);
+        if ($testDir === null) {
+            $status['error'] = 'Findes ikke i Web';
+        } elseif ($prodDir === null) {
+            $status['error'] = 'Findes ikke i Prod';
+        } else {
+            try {
+                $status['changes'] = deploy_diff(
+                    $testDir,
+                    $prodDir,
+                    deploy_excluded_files($row['EkskluderFiler']),
+                    deploy_parse_list($row['EkskluderFoldere'])
+                );
+            } catch (Throwable $e) {
+                $status['error'] = $e->getMessage();
+            }
+        }
+        $deployStatus[$name] = $status;
+    }
+}
+
+/* Redigering af udeladelser (?edit=ID). */
+$editRow = null;
+$editTree = [];
+$editTruncated = false;
+$editMissing = ['files' => [], 'folders' => []];
+$editFiles = [];
+$editFolders = [];
+$treeLimit = 3000;
+if ($deployAvailable && isset($_GET['edit'])) {
+    $editRow = $deployRows[(int)$_GET['edit']] ?? null;
+    if ($editRow !== null) {
+        $editFiles = deploy_excluded_files($editRow['EkskluderFiler']);
+        $editFolders = deploy_parse_list($editRow['EkskluderFoldere']);
+        $testDir = deploy_project_dir($webRoot, $editRow['Projektnavn']);
+        if ($testDir !== null) {
+            $editTree = deploy_tree($testDir, $treeLimit, '', 0, $editTree, $editTruncated);
+        }
+        $existing = [];
+        foreach ($editTree as $node) {
+            $existing[($node['dir'] ? 'd:' : 'f:') . $node['rel']] = true;
+        }
+        foreach ($editFiles as $f) {
+            if (!isset($existing['f:' . $f]) && !in_array($f, DEPLOY_FORCED_FILES, true)) {
+                $editMissing['files'][] = $f;
+            }
+        }
+        foreach ($editFolders as $d) {
+            if (!isset($existing['d:' . $d])) {
+                $editMissing['folders'][] = $d;
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Tabelstrukturer (uændret funktion)                                  */
+/* ------------------------------------------------------------------ */
 
 $allTables = [];
 if ($isAuthorized) {
@@ -124,17 +350,14 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         $sections = [];
 
         foreach ($selectedTables as $tableName) {
-            // The original name is used internally for DESCRIBE only.
-            $safeIdentifier = '`' . str_replace('`', '``', $tableName) . '`';
+            $displayName = $tableName;
+            if ($prefixToRemove !== '' && str_starts_with($displayName, $prefixToRemove)) {
+                $displayName = substr($displayName, strlen($prefixToRemove));
+            }
 
             try {
-                $statement = $pdo->query("DESCRIBE {$safeIdentifier}");
+                $statement = $pdo->query('DESCRIBE ' . quote_identifier($tableName));
                 $rows = $statement->fetchAll(PDO::FETCH_ASSOC);
-
-                $displayName = $tableName;
-                if ($prefixToRemove !== '' && str_starts_with($displayName, $prefixToRemove)) {
-                    $displayName = substr($displayName, strlen($prefixToRemove));
-                }
 
                 $lines = [];
                 // Exact requested heading text. Do not expose the original table name.
@@ -182,10 +405,6 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                 $sections[] = implode("\n", $lines);
             } catch (Throwable $e) {
                 // Do not reveal the underlying table name in generated text.
-                $displayName = $tableName;
-                if ($prefixToRemove !== '' && str_starts_with($displayName, $prefixToRemove)) {
-                    $displayName = substr($displayName, strlen($prefixToRemove));
-                }
                 $sections[] = 'Table symbol: ' . $displayName . "\nERROR: Could not describe this table.";
             }
         }
@@ -201,7 +420,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Maybe – Weboversigt</title>
     <style>
-        :root { color-scheme: light; --bg:#f4f6f8; --card:#fff; --text:#17202a; --muted:#667085; --line:#d9e0e7; --accent:#2457c5; }
+        :root { color-scheme: light; --bg:#f4f6f8; --card:#fff; --text:#17202a; --muted:#667085; --line:#d9e0e7; --accent:#2457c5; --ok:#1f7a4d; --warn:#b54708; }
         * { box-sizing: border-box; }
         body { margin:0; padding:24px; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
         main { max-width:1100px; margin:0 auto; }
@@ -209,27 +428,53 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         h2 { margin:0 0 14px; font-size:20px; }
         .intro { margin:0 0 22px; color:var(--muted); }
         .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px; margin:0 0 20px; }
-        .sites { display:grid; grid-template-columns:repeat(auto-fill,minmax(190px,1fr)); gap:10px; }
-        .site { display:block; padding:12px 14px; border:1px solid var(--line); border-radius:9px; color:var(--accent); text-decoration:none; overflow-wrap:anywhere; }
-        .site:hover { background:#f2f6ff; border-color:#a9bce9; }
+        .sites { display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:10px; }
+        .site { display:flex; flex-direction:column; gap:6px; padding:12px 14px; border:1px solid var(--line); border-radius:9px; overflow-wrap:anywhere; }
+        .site a { color:var(--accent); text-decoration:none; }
+        .site a:hover { text-decoration:underline; }
+        .site form { margin:0; }
+        .badge { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; font-weight:600; }
+        .badge.ok { background:#e7f6ee; color:var(--ok); }
+        .badge.warn { background:#fff4e5; color:var(--warn); }
+        .badge.err { background:#fff1f0; color:#9d241b; }
         .muted { color:var(--muted); font-size:13px; }
         .table-list { display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:8px 14px; max-height:380px; overflow:auto; padding:2px; }
         .table-option { display:flex; align-items:center; gap:9px; padding:7px 8px; border-radius:7px; overflow-wrap:anywhere; }
         .table-option:hover { background:#f5f7fa; }
-        input[type="text"] { width:100%; max-width:420px; padding:10px 12px; border:1px solid var(--line); border-radius:8px; font:inherit; }
+        input[type="text"], select { width:100%; max-width:420px; padding:10px 12px; border:1px solid var(--line); border-radius:8px; font:inherit; background:#fff; }
         input[type="checkbox"] { width:17px; height:17px; flex:0 0 auto; }
-        button { border:0; border-radius:8px; padding:10px 16px; background:var(--accent); color:#fff; font:inherit; font-weight:600; cursor:pointer; }
-        button.secondary { background:#e9edf3; color:var(--text); }
-        .actions { display:flex; flex-wrap:wrap; gap:9px; margin:14px 0; }
+        button, .button { display:inline-block; border:0; border-radius:8px; padding:10px 16px; background:var(--accent); color:#fff; font:inherit; font-weight:600; cursor:pointer; text-decoration:none; }
+        button.secondary, .button.secondary { background:#e9edf3; color:var(--text); }
+        button.danger { background:#fbe9e7; color:#9d241b; }
+        button.small, .button.small { padding:5px 10px; font-size:13px; }
+        .actions { display:flex; flex-wrap:wrap; align-items:center; gap:9px; margin:14px 0; }
         textarea { width:100%; min-height:360px; padding:14px; border:1px solid var(--line); border-radius:8px; background:#101820; color:#e7edf5; font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; white-space:pre; }
-        .error { padding:10px 12px; margin:12px 0; background:#fff1f0; border:1px solid #ffc9c4; border-radius:8px; color:#9d241b; }
-        @media (max-width:600px) { body { padding:14px; } .card { padding:15px; } h1 { font-size:23px; } }
+        .error { padding:10px 12px; margin:12px 0; background:#fff1f0; border:1px solid #ffc9c4; border-radius:8px; color:#9d241b; white-space:pre-line; }
+        .success { padding:10px 12px; margin:0 0 20px; background:#e7f6ee; border:1px solid #b5e2c8; border-radius:8px; color:var(--ok); white-space:pre-line; }
+        table.list { width:100%; border-collapse:collapse; }
+        table.list th, table.list td { text-align:left; padding:8px; border-bottom:1px solid var(--line); vertical-align:top; }
+        table.list th { font-size:13px; color:var(--muted); font-weight:600; }
+        .paths { font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; white-space:pre-line; }
+        .add-form { display:grid; grid-template-columns:minmax(180px,1fr) minmax(180px,2fr) auto; gap:10px; align-items:end; margin-top:16px; }
+        .add-form label { display:block; font-size:13px; font-weight:600; margin-bottom:4px; }
+        .tree { max-height:520px; overflow:auto; border:1px solid var(--line); border-radius:8px; padding:6px 0; font:13px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace; }
+        .tree label { display:flex; align-items:center; gap:8px; padding:3px 10px; cursor:pointer; }
+        .tree label:hover { background:#f5f7fa; }
+        .tree label.covered { opacity:.4; }
+        .tree .folder { font-weight:600; }
+        details summary { cursor:pointer; }
+        details ul { margin:6px 0 0; padding-left:18px; max-height:200px; overflow:auto; font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; }
+        @media (max-width:700px) { body { padding:14px; } .card { padding:15px; } h1 { font-size:23px; } .add-form { grid-template-columns:1fr; } }
     </style>
 </head>
 <body>
 <main>
     <h1>Maybe – Weboversigt</h1>
-    <p class="intro">Genveje til websites og udtræk af MySQL-tabelstrukturer.</p>
+    <p class="intro">Genveje til websites, deploy fra test til produktion og udtræk af MySQL-tabelstrukturer.</p>
+
+    <?php if (is_array($flash)): ?>
+        <div class="<?= $flash['type'] === 'ok' ? 'success' : 'error' ?>"><?= h((string)$flash['text']) ?></div>
+    <?php endif; ?>
 
     <section class="card">
         <h2>Websites</h2>
@@ -237,10 +482,40 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             <div class="sites">
                 <?php foreach ($websites as $website): ?>
                     <?php $url = rtrim($webUrl, '/') . '/' . rawurlencode($website) . '/'; ?>
-                    <a class="site" href="<?= h($url) ?>" target="_blank" rel="noopener">
-                        <strong><?= h($website) ?></strong><br>
+                    <div class="site">
+                        <a href="<?= h($url) ?>" target="_blank" rel="noopener"><strong><?= h($website) ?></strong></a>
                         <span class="muted"><?= h($url) ?></span>
-                    </a>
+
+                        <?php if (isset($deployStatus[$website])): ?>
+                            <?php
+                            $st = $deployStatus[$website];
+                            $count = count($st['changes']);
+                            $prodSiteUrl = $prodUrl . '/' . rawurlencode($website) . '/';
+                            ?>
+                            <a class="muted" href="<?= h($prodSiteUrl) ?>" target="_blank" rel="noopener">Prod: <?= h($prodSiteUrl) ?></a>
+                            <?php if ($st['error'] !== ''): ?>
+                                <span><span class="badge err"><?= h($st['error']) ?></span></span>
+                            <?php elseif ($count === 0): ?>
+                                <span><span class="badge ok">Prod er opdateret</span></span>
+                            <?php else: ?>
+                                <details>
+                                    <summary><span class="badge warn"><?= $count ?> <?= $count === 1 ? 'fil' : 'filer' ?> afviger</span></summary>
+                                    <ul>
+                                        <?php foreach (array_slice($st['changes'], 0, 200, true) as $rel => $kind): ?>
+                                            <li><?= h($rel) ?> <span class="muted">(<?= h($kind) ?>)</span></li>
+                                        <?php endforeach; ?>
+                                        <?php if ($count > 200): ?><li class="muted">… og <?= $count - 200 ?> mere</li><?php endif; ?>
+                                    </ul>
+                                </details>
+                                <form method="post" onsubmit="return confirm(<?= h(json_encode("Deploy {$website} til produktion?\n{$count} filer kopieres fra test til prod.", JSON_UNESCAPED_UNICODE)) ?>);">
+                                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                    <input type="hidden" name="action" value="deploy_run">
+                                    <input type="hidden" name="id" value="<?= (int)$st['row']['ID'] ?>">
+                                    <button type="submit" class="small">Deploy til prod</button>
+                                </form>
+                            <?php endif; ?>
+                        <?php endif; ?>
+                    </div>
                 <?php endforeach; ?>
             </div>
         <?php else: ?>
@@ -249,6 +524,126 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
     </section>
 
     <?php if ($isAuthorized): ?>
+    <section class="card">
+        <h2>Deploy – sites med test og produktion</h2>
+        <?php if ($deployError !== ''): ?>
+            <div class="error"><?= h($deployError) ?></div>
+        <?php else: ?>
+            <p class="muted">
+                Test: <?= h($webRoot) ?><br>
+                Prod: <?= h($prodRoot) ?><?= is_dir($prodRoot) ? '' : ' (findes ikke)' ?>
+            </p>
+
+            <?php if ($deployRows): ?>
+                <table class="list">
+                    <thead>
+                    <tr><th>Projekt</th><th>Beskrivelse</th><th>Udeladte filer</th><th>Udeladte foldere</th><th></th></tr>
+                    </thead>
+                    <tbody>
+                    <?php foreach ($deployRows as $row): ?>
+                        <tr>
+                            <td><strong><?= h($row['Projektnavn']) ?></strong></td>
+                            <td><?= h((string)$row['Beskrivelse']) ?></td>
+                            <td class="paths"><?= h(implode("\n", deploy_excluded_files($row['EkskluderFiler']))) ?></td>
+                            <td class="paths"><?= h(implode("\n", deploy_parse_list($row['EkskluderFoldere']))) ?: '<span class="muted">–</span>' ?></td>
+                            <td>
+                                <div class="actions" style="margin:0">
+                                    <a class="button secondary small" href="?edit=<?= (int)$row['ID'] ?>#udelad">Udeladelser</a>
+                                    <form method="post" onsubmit="return confirm(<?= h(json_encode("Fjern {$row['Projektnavn']} fra deploy-listen?\nDer slettes ingen filer.", JSON_UNESCAPED_UNICODE)) ?>);" style="margin:0">
+                                        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                        <input type="hidden" name="action" value="deploy_remove">
+                                        <input type="hidden" name="id" value="<?= (int)$row['ID'] ?>">
+                                        <button type="submit" class="danger small">Fjern</button>
+                                    </form>
+                                </div>
+                            </td>
+                        </tr>
+                    <?php endforeach; ?>
+                    </tbody>
+                </table>
+            <?php else: ?>
+                <p class="muted">Ingen projekter er registreret endnu.</p>
+            <?php endif; ?>
+
+            <?php if ($suggestions): ?>
+                <form method="post" class="add-form">
+                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                    <input type="hidden" name="action" value="deploy_add">
+                    <div>
+                        <label for="projektnavn">Nyt projekt (findes i både Web og Prod)</label>
+                        <select id="projektnavn" name="projektnavn" required>
+                            <?php foreach ($suggestions as $s): ?>
+                                <option value="<?= h($s) ?>"><?= h($s) ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="beskrivelse">Beskrivelse</label>
+                        <input type="text" id="beskrivelse" name="beskrivelse" maxlength="1000">
+                    </div>
+                    <div><button type="submit">Tilføj</button></div>
+                </form>
+                <p class="muted">Nye projekter får automatisk <?= h(implode(' og ', DEPLOY_FORCED_FILES)) ?> som udeladte filer.</p>
+            <?php else: ?>
+                <p class="muted">Ingen nye forslag – alle mapper der findes i både Web og Prod er registreret.</p>
+            <?php endif; ?>
+        <?php endif; ?>
+    </section>
+
+    <?php if ($editRow !== null): ?>
+    <form method="post" class="card" id="udelad">
+        <h2>Udeladelser – <?= h($editRow['Projektnavn']) ?></h2>
+        <p class="muted">
+            Markér filer og foldere, der ikke skal kopieres til produktion. En markeret folder udelader alt indhold.
+            <?= h(implode(' og ', DEPLOY_FORCED_FILES)) ?> i projektets rod er altid udeladt.
+        </p>
+        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+        <input type="hidden" name="action" value="deploy_save_excludes">
+        <input type="hidden" name="id" value="<?= (int)$editRow['ID'] ?>">
+
+        <?php if ($editMissing['files'] || $editMissing['folders']): ?>
+            <p><strong>Gemte udeladelser der ikke findes i test lige nu</strong></p>
+            <div class="tree" style="max-height:160px; margin-bottom:14px">
+                <?php foreach ($editMissing['folders'] as $d): ?>
+                    <label><input type="checkbox" name="folders[]" value="<?= h($d) ?>" checked> <span class="folder"><?= h($d) ?>/</span></label>
+                <?php endforeach; ?>
+                <?php foreach ($editMissing['files'] as $f): ?>
+                    <label><input type="checkbox" name="files[]" value="<?= h($f) ?>" checked> <span><?= h($f) ?></span></label>
+                <?php endforeach; ?>
+            </div>
+        <?php endif; ?>
+
+        <?php if ($editTree): ?>
+            <div class="tree" id="tree">
+                <?php foreach ($editTree as $node): ?>
+                    <?php
+                    $forced = !$node['dir'] && in_array($node['rel'], DEPLOY_FORCED_FILES, true);
+                    $checked = $node['dir'] ? in_array($node['rel'], $editFolders, true) : in_array($node['rel'], $editFiles, true);
+                    ?>
+                    <label style="padding-left:<?= 10 + $node['depth'] * 20 ?>px" data-path="<?= h($node['rel']) ?>" data-dir="<?= $node['dir'] ? '1' : '0' ?>">
+                        <input type="checkbox"
+                               name="<?= $node['dir'] ? 'folders[]' : 'files[]' ?>"
+                               value="<?= h($node['rel']) ?>"
+                            <?= $checked || $forced ? 'checked' : '' ?>
+                            <?= $forced ? 'disabled title="Altid udeladt"' : '' ?>>
+                        <span class="<?= $node['dir'] ? 'folder' : '' ?>"><?= h($node['name']) ?><?= $node['dir'] ? '/' : '' ?></span>
+                    </label>
+                <?php endforeach; ?>
+            </div>
+            <?php if ($editTruncated): ?>
+                <p class="muted">Listen er afkortet ved <?= $treeLimit ?> poster.</p>
+            <?php endif; ?>
+        <?php else: ?>
+            <p class="muted">Projektmappen i Web er tom eller findes ikke.</p>
+        <?php endif; ?>
+
+        <div class="actions">
+            <button type="submit">Gem udeladelser</button>
+            <a class="button secondary" href="<?= h($selfUrl) ?>">Luk</a>
+        </div>
+    </form>
+    <?php endif; ?>
+
     <form method="post" class="card">
         <h2>MySQL – vælg tabeller</h2>
         <p class="muted">Vælg de tabeller, som Claude skal arbejde med.</p>
@@ -322,6 +717,25 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             document.getElementById('copyOutput').textContent = 'Kopieret!';
         }
     });
+
+    /* Udeladelser: indhold under en markeret folder er dækket af folderen. */
+    const tree = document.getElementById('tree');
+    if (tree) {
+        const labels = Array.from(tree.querySelectorAll('label[data-path]'));
+        const refreshCovered = () => {
+            const excludedFolders = labels
+                .filter(l => l.dataset.dir === '1' && l.querySelector('input').checked)
+                .map(l => l.dataset.path + '/');
+            labels.forEach(l => {
+                const covered = excludedFolders.some(f => l.dataset.path.startsWith(f));
+                const input = l.querySelector('input');
+                l.classList.toggle('covered', covered);
+                if (!input.hasAttribute('title')) input.disabled = covered;
+            });
+        };
+        tree.addEventListener('change', refreshCovered);
+        refreshCovered();
+    }
 </script>
 </body>
 </html>
