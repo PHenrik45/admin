@@ -1,0 +1,27 @@
+<?php
+// config.php – læses af index.php
+return [
+    'db' => [
+        'host'     => '127.0.0.1',
+        'user'     => 'user',
+        'password' => 'password',
+        'database' => 'db',
+        'charset'  => 'utf8mb4',
+    ],
+
+    'mail' => [
+        'aktiv' => true,
+        'til'   => 'info@maybe.dk',   // flere: 'a@x.dk, b@y.dk'
+        'fra'   => 'template@maybe.dk',   // bør være en adresse på jeres eget domæne
+        'emne'  => 'Template: subject',
+        
+    ],
+
+
+    // Synonym (bruges i koden) => faktisk tabelnavn i databasen
+    'tables' => [
+        'IP'       => 'DBNavn',
+        'Deploy'   => 'Deploy',
+        'Synonym'  => 'DBNavn',
+    ],
+];
