@@ -131,7 +131,15 @@ if ($isAuthorized) {
 
 /* Projekter der findes i både Web og Prod, men ikke er registreret endnu. */
 $registeredNames = array_map(static fn(array $r): string => $r['Projektnavn'], $deployRows);
-$prodDirs = deploy_list_dirs($prodRoot);
+$prodDirs = array_values(array_filter(
+    deploy_list_dirs($prodRoot),
+    static fn(string $d): bool => $d !== 'vendor' && $d !== $adminFolder
+));
+
+/* Alle sites: mapper i Web og/eller Prod. */
+$allSites = array_values(array_unique(array_merge($websites, $prodDirs)));
+natcasesort($allSites);
+$allSites = array_values($allSites);
 $suggestions = array_values(array_filter(
     array_intersect($websites, $prodDirs),
     static fn(string $d): bool => !in_array($d, $registeredNames, true)
@@ -445,6 +453,12 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         .badge.warn { background:#fff4e5; color:var(--warn); }
         .badge.err { background:#fff1f0; color:#9d241b; }
         .muted { color:var(--muted); font-size:13px; }
+        .env-links { display:flex; gap:6px; }
+        .env { flex:1; text-align:center; padding:5px 8px; border-radius:7px; font-size:13px; font-weight:600; text-decoration:none; }
+        .site a.env:hover { text-decoration:none; filter:brightness(.95); }
+        .env.test { background:#eef3ff; color:var(--accent); border:1px solid #c9d7f5; }
+        .env.prod { background:#e7f6ee; color:var(--ok); border:1px solid #b5e2c8; }
+        .env.none { background:#f4f6f8; color:#a0a8b3; border:1px dashed var(--line); }
         .table-list { display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:8px 14px; max-height:380px; overflow:auto; padding:2px; }
         .table-option { display:flex; align-items:center; gap:9px; padding:7px 8px; border-radius:7px; overflow-wrap:anywhere; }
         .table-option:hover { background:#f5f7fa; }
@@ -485,21 +499,33 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
 
     <section class="card">
         <h2>Websites</h2>
-        <?php if ($websites): ?>
+        <?php if ($allSites): ?>
             <div class="sites">
-                <?php foreach ($websites as $website): ?>
-                    <?php $url = rtrim($webUrl, '/') . '/' . rawurlencode($website) . '/'; ?>
+                <?php foreach ($allSites as $website): ?>
+                    <?php
+                    $testSiteUrl = in_array($website, $websites, true) ? rtrim($webUrl, '/') . '/' . rawurlencode($website) . '/' : null;
+                    $prodSiteUrl = in_array($website, $prodDirs, true) ? $prodUrl . '/' . rawurlencode($website) . '/' : null;
+                    ?>
                     <div class="site">
-                        <a href="<?= h($url) ?>" target="_blank" rel="noopener"><strong><?= h($website) ?></strong></a>
-                        <span class="muted"><?= h($url) ?></span>
+                        <strong><?= h($website) ?></strong>
+                        <div class="env-links">
+                            <?php if ($testSiteUrl !== null): ?>
+                                <a class="env test" href="<?= h($testSiteUrl) ?>" target="_blank" rel="noopener" title="<?= h($testSiteUrl) ?>">Test</a>
+                            <?php else: ?>
+                                <span class="env none" title="Findes ikke i Web">Test</span>
+                            <?php endif; ?>
+                            <?php if ($prodSiteUrl !== null): ?>
+                                <a class="env prod" href="<?= h($prodSiteUrl) ?>" target="_blank" rel="noopener" title="<?= h($prodSiteUrl) ?>">Prod</a>
+                            <?php else: ?>
+                                <span class="env none" title="Findes ikke i Prod">Prod</span>
+                            <?php endif; ?>
+                        </div>
 
                         <?php if (isset($deployStatus[$website])): ?>
                             <?php
                             $st = $deployStatus[$website];
                             $count = count($st['changes']);
-                            $prodSiteUrl = $prodUrl . '/' . rawurlencode($website) . '/';
                             ?>
-                            <a class="muted" href="<?= h($prodSiteUrl) ?>" target="_blank" rel="noopener">Prod: <?= h($prodSiteUrl) ?></a>
                             <?php if ($st['error'] !== ''): ?>
                                 <span><span class="badge err"><?= h($st['error']) ?></span></span>
                             <?php elseif ($count === 0): ?>
