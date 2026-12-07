@@ -75,10 +75,17 @@ if ($webUrl === '') {
     $webUrl = '/';
 }
 
-$websites = array_values(array_filter(
-    deploy_list_dirs($webRoot),
-    static fn(string $d): bool => $d !== 'vendor' && $d !== $adminFolder
+/*
+ * Mapper der ikke vises som sites (sammenlignes uden forskel på store/små bogstaver).
+ * Flere kan tilføjes i config.php med 'skjulte_sites' => ['Navn', ...].
+ */
+$hiddenSites = array_map('strtolower', array_merge(
+    ['vendor', $adminFolder, 'GitPHPTemplate', 'GitTemplateWorkflowTarget'],
+    array_filter((array)($config['skjulte_sites'] ?? []), 'is_string')
 ));
+$isVisibleSite = static fn(string $d): bool => !in_array(strtolower($d), $hiddenSites, true);
+
+$websites = array_values(array_filter(deploy_list_dirs($webRoot), $isVisibleSite));
 
 /*
  * IP allowlist: only IP addresses present in the table mapped as
@@ -131,10 +138,7 @@ if ($isAuthorized) {
 
 /* Projekter der findes i både Web og Prod, men ikke er registreret endnu. */
 $registeredNames = array_map(static fn(array $r): string => $r['Projektnavn'], $deployRows);
-$prodDirs = array_values(array_filter(
-    deploy_list_dirs($prodRoot),
-    static fn(string $d): bool => $d !== 'vendor' && $d !== $adminFolder
-));
+$prodDirs = array_values(array_filter(deploy_list_dirs($prodRoot), $isVisibleSite));
 
 /* Alle sites: mapper i Web og/eller Prod. */
 $allSites = array_values(array_unique(array_merge($websites, $prodDirs)));
