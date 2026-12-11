@@ -717,6 +717,14 @@ $prefixToRemove = isset($_POST['prefix']) && is_string($_POST['prefix'])
 $output = '';
 $errorMessage = '';
 
+/* Filter i tabelvalget: projekter med prefixer, og valgt projekt/miljø. */
+$tableFilterProjects = $prefixColumnsMissing ? [] : array_values(array_filter(
+    $deployRows,
+    static fn(array $r): bool => $r['PrefixTest'] !== '' || $r['PrefixProd'] !== ''
+));
+$filterProjectId = (int)($_POST['filter_projekt'] ?? 0);
+$filterEnv = ($_POST['filter_miljo'] ?? 'test') === 'prod' ? 'prod' : 'test';
+
 /* Eksempel på config.php (vises kun for godkendte IP-adresser). */
 $configExample = null;
 if ($isAuthorized) {
@@ -820,6 +828,16 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         .badge.warn { background:#fff4e5; color:var(--warn); }
         .badge.err { background:#fff1f0; color:#9d241b; }
         .muted { color:var(--muted); font-size:13px; }
+        details.card > summary { cursor:pointer; list-style:none; display:flex; align-items:center; gap:10px; user-select:none; }
+        details.card > summary::-webkit-details-marker { display:none; }
+        details.card > summary::before { content:'▸'; color:var(--muted); font-size:14px; width:12px; transition:transform .15s; }
+        details.card[open] > summary::before { transform:rotate(90deg); }
+        details.card > summary h2 { margin:0; }
+        details.card[open] > summary { margin-bottom:14px; }
+        .table-filter { display:flex; flex-wrap:wrap; align-items:center; gap:8px 14px; padding:10px 12px; margin:10px 0 4px; background:#f5f7fa; border-radius:8px; }
+        .table-filter select { width:auto; min-width:180px; padding:7px 10px; }
+        .env-choice { display:flex; align-items:center; gap:5px; }
+        .table-option[hidden] { display:none; }
         .env-links { display:flex; gap:6px; }
         .env { flex:1; text-align:center; padding:5px 8px; border-radius:7px; font-size:13px; font-weight:600; text-decoration:none; }
         .site a.env:hover { text-decoration:none; filter:brightness(.95); }
@@ -935,8 +953,8 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
     </section>
 
     <?php if ($isAuthorized): ?>
-    <section class="card">
-        <h2>Deploy – sites med test og produktion</h2>
+    <details class="card" id="deploy">
+        <summary><h2>Deploy – sites med test og produktion</h2></summary>
         <?php if ($deployError !== ''): ?>
             <div class="error"><?= h($deployError) ?></div>
         <?php else: ?>
@@ -1007,10 +1025,10 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                 <p class="muted">Ingen nye forslag – alle mapper der findes i både Web og Prod er registreret.</p>
             <?php endif; ?>
         <?php endif; ?>
-    </section>
+    </details>
 
-    <section class="card" id="projekter">
-        <h2>Projekter – opret og slet</h2>
+    <details class="card" id="projekter" <?= is_array($deletePending) ? 'open' : '' ?>>
+        <summary><h2>Projekter – opret og slet</h2></summary>
 
         <h3>Opret nyt projekt</h3>
         <p class="muted">
@@ -1103,11 +1121,11 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         <?php else: ?>
             <p class="muted">Der er ingen projekter at slette.</p>
         <?php endif; ?>
-    </section>
+    </details>
 
     <?php if ($dbRow !== null): ?>
-    <section class="card" id="database">
-        <h2>Database – <?= h($dbRow['Projektnavn']) ?></h2>
+    <details class="card" id="database" open>
+        <summary><h2>Database – <?= h($dbRow['Projektnavn']) ?></h2></summary>
         <?php if ($prefixColumnsMissing): ?>
             <div class="error">Kolonnerne til tabelprefixer mangler i Deploy-tabellen. Kør denne SQL i databasen (fx i phpMyAdmin) og genindlæs siden:</div>
             <ol class="sql-list"><li><pre><?= h($prefixAlterSql) ?></pre></li></ol>
@@ -1234,12 +1252,13 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             <?php endif; ?>
         <?php endif; ?>
         <div class="actions"><a class="button secondary" href="<?= h($selfUrl) ?>">Luk</a></div>
-    </section>
+    </details>
     <?php endif; ?>
 
     <?php if ($editRow !== null): ?>
-    <form method="post" class="card" id="udelad">
-        <h2>Udeladelser – <?= h($editRow['Projektnavn']) ?></h2>
+    <details class="card" id="udelad" open>
+        <summary><h2>Udeladelser – <?= h($editRow['Projektnavn']) ?></h2></summary>
+    <form method="post">
         <p class="muted">
             Markér filer og foldere, der ikke skal kopieres til produktion. En markeret folder udelader alt indhold.
             <?= h(implode(' og ', DEPLOY_FORCED_FILES)) ?> i projektets rod er altid udeladt.
@@ -1289,10 +1308,11 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             <a class="button secondary" href="<?= h($selfUrl) ?>">Luk</a>
         </div>
     </form>
+    </details>
     <?php endif; ?>
 
-    <section class="card">
-        <h2>Eksempel på config.php</h2>
+    <details class="card" id="config">
+        <summary><h2>Eksempel på config.php</h2></summary>
         <?php if ($configExample === null): ?>
             <p class="muted">Filen config_eksempel.txt blev ikke fundet i admin-mappen.</p>
         <?php else: ?>
@@ -1302,11 +1322,28 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             </div>
             <textarea id="configExample" readonly spellcheck="false" style="min-height:260px"><?= h($configExample) ?></textarea>
         <?php endif; ?>
-    </section>
+    </details>
 
-    <form method="post" class="card">
-        <h2>MySQL – vælg tabeller</h2>
+    <details class="card" id="mysql" <?= ($output !== '' || $errorMessage !== '') ? 'open' : '' ?>>
+        <summary><h2>MySQL – vælg tabeller</h2></summary>
+    <form method="post">
         <p class="muted">Vælg de tabeller, som Claude skal arbejde med.</p>
+
+        <?php if ($tableFilterProjects): ?>
+            <div class="table-filter">
+                <label for="filterProject"><strong>Projekt</strong></label>
+                <select id="filterProject" name="filter_projekt">
+                    <option value="">Alle tabeller</option>
+                    <?php foreach ($tableFilterProjects as $fp): ?>
+                        <option value="<?= (int)$fp['ID'] ?>" data-test="<?= h($fp['PrefixTest']) ?>" data-prod="<?= h($fp['PrefixProd']) ?>"
+                            <?= $filterProjectId === (int)$fp['ID'] ? 'selected' : '' ?>><?= h($fp['Projektnavn']) ?></option>
+                    <?php endforeach; ?>
+                </select>
+                <label class="env-choice"><input type="radio" name="filter_miljo" value="test" <?= $filterEnv === 'test' ? 'checked' : '' ?>> Test</label>
+                <label class="env-choice"><input type="radio" name="filter_miljo" value="prod" <?= $filterEnv === 'prod' ? 'checked' : '' ?>> Prod</label>
+                <span class="muted" id="filterInfo"></span>
+            </div>
+        <?php endif; ?>
 
         <div class="actions">
             <button type="button" class="secondary" id="selectAll">Vælg alle</button>
@@ -1316,7 +1353,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
 
         <div class="table-list">
             <?php foreach ($allTables as $table): ?>
-                <label class="table-option">
+                <label class="table-option" data-table="<?= h((string)$table) ?>">
                     <input type="checkbox" name="tables[]" value="<?= h((string)$table) ?>"
                         <?= in_array($table, $selectedTables, true) ? 'checked' : '' ?>>
                     <span><?= h((string)$table) ?></span>
@@ -1345,10 +1382,11 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             <p class="muted">Kopier hele teksten og indsæt den i Claude.</p>
         <?php endif; ?>
     </form>
+    </details>
     <?php endif; ?>
 </main>
 <script>
-    const checkboxes = () => Array.from(document.querySelectorAll('input[name="tables[]"]'));
+    const checkboxes = () => Array.from(document.querySelectorAll('input[name="tables[]"]')).filter(cb => !cb.disabled);
     const updateCount = () => {
         const count = checkboxes().filter(cb => cb.checked).length;
         const el = document.getElementById('selectedCount');
@@ -1378,6 +1416,57 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         btn.textContent = 'Kopieret!';
         setTimeout(() => { btn.textContent = 'Kopiér til Claude'; }, 2000);
     }));
+
+    /* Tabelfilter: vis kun test- eller produktionstabeller for et projekt. */
+    const filterProject = document.getElementById('filterProject');
+    const applyTableFilter = (fillPrefix) => {
+        if (!filterProject) return;
+        const opt = filterProject.selectedOptions[0];
+        const envInput = document.querySelector('input[name="filter_miljo"]:checked');
+        const env = envInput ? envInput.value : 'test';
+        const active = !!(opt && opt.value);
+        const prefix = active ? (env === 'test' ? opt.dataset.test : opt.dataset.prod) : '';
+        const other = active ? (env === 'test' ? opt.dataset.prod : opt.dataset.test) : '';
+        const labels = Array.from(document.querySelectorAll('.table-option[data-table]'));
+        let shown = 0;
+        labels.forEach(label => {
+            const t = label.dataset.table;
+            // Starter det andet prefix med dette (fx hnp_ og hnp_test_), hører de tabeller ikke med.
+            const show = !active || (prefix !== '' && t.startsWith(prefix) && t.length > prefix.length
+                && !(other.length > prefix.length && other.startsWith(prefix) && t.startsWith(other)));
+            label.hidden = !show;
+            label.querySelector('input').disabled = !show;
+            if (show) shown++;
+        });
+        document.querySelectorAll('input[name="filter_miljo"]').forEach(r => r.disabled = !active);
+        const info = document.getElementById('filterInfo');
+        if (info) {
+            info.textContent = !active ? labels.length + ' tabeller'
+                : prefix === '' ? 'Projektet har intet ' + (env === 'test' ? 'test' : 'produktions') + 'prefix'
+                : shown + ' tabeller med prefixet ' + prefix;
+        }
+        const prefixInput = document.getElementById('prefix');
+        if (fillPrefix && active && prefix && prefixInput) prefixInput.value = prefix;
+        updateCount();
+    };
+    if (filterProject) {
+        filterProject.addEventListener('change', () => applyTableFilter(true));
+        document.querySelectorAll('input[name="filter_miljo"]').forEach(r => r.addEventListener('change', () => applyTableFilter(true)));
+        applyTableFilter(false);
+    }
+
+    /* Åbn den sektion, som et #anker i adressen peger på. */
+    const openFromHash = () => {
+        if (!location.hash) return;
+        const target = document.getElementById(decodeURIComponent(location.hash.slice(1)));
+        const section = target && target.closest('details');
+        if (section) {
+            section.open = true;
+            target.scrollIntoView();
+        }
+    };
+    window.addEventListener('hashchange', openFromHash);
+    openFromHash();
 
     /* Udeladelser: indhold under en markeret folder er dækket af folderen. */
     const tree = document.getElementById('tree');
