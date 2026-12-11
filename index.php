@@ -843,6 +843,8 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         table.list th, table.list td { text-align:left; padding:8px; border-bottom:1px solid var(--line); vertical-align:top; }
         table.list th { font-size:13px; color:var(--muted); font-weight:600; }
         .paths { font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; white-space:pre-line; }
+        td.prefixes { white-space:nowrap; font-size:13px; line-height:1.7; }
+        td.prefixes code { font-size:12px; }
         .prefix-form { display:grid; grid-template-columns:repeat(3,minmax(150px,1fr)) auto; gap:10px; align-items:end; margin-top:8px; }
         .prefix-form label { display:block; font-size:13px; font-weight:600; margin-bottom:4px; }
         .prefix-form input[type="text"] { max-width:none; }
@@ -946,7 +948,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             <?php if ($deployRows): ?>
                 <table class="list">
                     <thead>
-                    <tr><th>Projekt</th><th>Beskrivelse</th><th>Udeladte filer</th><th>Udeladte foldere</th><th></th></tr>
+                    <tr><th>Projekt</th><th>Beskrivelse</th><th>Udeladte filer</th><th>Udeladte foldere</th><?php if (!$prefixColumnsMissing): ?><th>Tabelprefixer</th><?php endif; ?><th></th></tr>
                     </thead>
                     <tbody>
                     <?php foreach ($deployRows as $row): ?>
@@ -955,6 +957,13 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                             <td><?= h((string)$row['Beskrivelse']) ?></td>
                             <td class="paths"><?= h(implode("\n", deploy_excluded_files($row['EkskluderFiler']))) ?></td>
                             <td class="paths"><?= h(implode("\n", deploy_parse_list($row['EkskluderFoldere']))) ?: '<span class="muted">–</span>' ?></td>
+                            <?php if (!$prefixColumnsMissing): ?>
+                                <td class="prefixes">
+                                    <?php foreach (['Test' => 'PrefixTest', 'Prod' => 'PrefixProd', 'Claude' => 'PrefixClaude'] as $label => $column): ?>
+                                        <div><span class="muted"><?= $label ?>:</span> <?= $row[$column] !== '' ? '<code>' . h($row[$column]) . '</code>' : '<span class="muted">–</span>' ?></div>
+                                    <?php endforeach; ?>
+                                </td>
+                            <?php endif; ?>
                             <td>
                                 <div class="actions" style="margin:0">
                                     <a class="button secondary small" href="?edit=<?= (int)$row['ID'] ?>#udelad">Udeladelser</a>
