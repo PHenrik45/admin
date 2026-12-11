@@ -52,7 +52,9 @@ function github_request(array $s, string $method, string $path, ?array $body = n
     ];
     if ($body !== null) {
         $headers[] = 'Content-Type: application/json';
-        curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body, JSON_UNESCAPED_SLASHES));
+        // Et tomt PHP-array skal sendes som JSON-objektet {} – GitHub afviser [].
+        $json = $body === [] ? '{}' : json_encode($body, JSON_UNESCAPED_SLASHES);
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $json);
     }
     curl_setopt_array($ch, [
         CURLOPT_CUSTOMREQUEST  => $method,
@@ -206,13 +208,15 @@ function github_create_project_repo(array $config, string $name, string $descrip
     // 3. Miljø (environment). Er det ikke tilgængeligt (fx privat repo på gratis plan),
     //    bruges repository-secrets og environment-linjen fjernes fra workflowet.
     $useEnvironment = false;
+    $envReason = '';
     if ($s['environment'] !== '') {
-        [$status] = github_request($s, 'PUT', $repoPath . '/environments/' . rawurlencode($s['environment']), []);
+        [$status, $data] = github_request($s, 'PUT', $repoPath . '/environments/' . rawurlencode($s['environment']), []);
         $useEnvironment = $status === 200;
+        $envReason = " (HTTP {$status}: " . ($data['message'] ?? 'ukendt fejl') . ')';
     }
     $steps[] = $useEnvironment
         ? "Miljøet {$s['environment']} er oprettet"
-        : 'Miljø blev ikke oprettet – secrets lægges på repository-niveau';
+        : 'Miljø blev ikke oprettet' . $envReason . ' – secrets lægges på repository-niveau';
 
     // 4. Secrets (krypteret med repository'ets offentlige nøgle).
     $keyPath = $useEnvironment
