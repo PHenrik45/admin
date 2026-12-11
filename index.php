@@ -1131,7 +1131,8 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             <?php else: ?>
                 <p class="muted">
                     Tabelnavne der starter med <code><?= h($dbRow['PrefixClaude']) ?></code> får i stedet prefixet <code><?= h($dbRow['PrefixProd']) ?></code>.
-                    Tekst i anførselstegn og kommentarer ændres ikke. Intet udføres, før du har set resultatet og trykket på knappen.
+                    Kun tabelnavne ændres – kolonner, aliaser, tekst i anførselstegn og kommentarer ændres ikke.
+                    Intet udføres, før du har set resultatet og trykket på knappen.
                 </p>
                 <form method="post">
                     <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
@@ -1152,7 +1153,14 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                                 <?php endforeach; ?>
                             </p>
                         <?php else: ?>
-                            <div class="error">Der blev ikke fundet nogen navne, der starter med <?= h($dbRow['PrefixClaude']) ?>. Tjek Claudes prefix.</div>
+                            <div class="error">Der blev ikke fundet nogen tabelnavne, der starter med <?= h($dbRow['PrefixClaude']) ?>. Tjek Claudes prefix.</div>
+                        <?php endif; ?>
+                        <?php if ($sqlPreview['untouched']): ?>
+                            <p class="muted">Ikke ændret (kolonner og aliaser med prefixet):
+                                <?php foreach ($sqlPreview['untouched'] as $name): ?>
+                                    <code><?= h($name) ?></code>
+                                <?php endforeach; ?>
+                            </p>
                         <?php endif; ?>
                         <ol class="sql-list">
                             <?php foreach ($sqlPreview['statements'] as $statement): ?>
