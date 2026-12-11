@@ -18,6 +18,27 @@ return [
     ],
 
 
+    // GitHub: opret repository ud fra skabelon, når et nyt projekt oprettes.
+    // token: fine-grained personal access token (se vejledning). Del det aldrig.
+    'github' => [
+        'token'       => 'github_pat_xxxxxxxxxxxxxxxx',
+        'owner'       => 'PHenrik45',
+        'template'    => 'GitPHPTemplate',
+        'private'     => true,                            // standard for afkrydsningen "Privat repository"
+        'environment' => 'Maybe',                         // miljø som deploy-workflowet bruger
+        'workflow'    => '.github/workflows/deploy.yml',
+        'server_dir'  => 'public_html/Web/{navn}/',       // {navn} erstattes med projektnavnet
+    ],
+
+    // FTP-oplysninger der lægges ind som secrets i hvert nyt repository.
+    'ftp' => [
+        'server'   => 'ftp.eksempel.dk',
+        'username' => 'brugernavn',
+        'password' => 'adgangskode',
+        'port'     => '21',
+    ],
+
+
     // Synonym (bruges i koden) => faktisk tabelnavn i databasen
     'tables' => [
         'IP'       => 'DBNavn',

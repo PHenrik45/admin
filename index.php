@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/deploy_lib.php';
 require_once __DIR__ . '/project_lib.php';
+require_once __DIR__ . '/github_lib.php';
 
 function h(string $value): string
 {
@@ -94,6 +95,11 @@ $templateDir = (string)($config['paths']['template'] ?? rtrim($webRoot, '/\\') .
 $deleteCodeMinutes = 10;
 $deleteMaxAttempts = 5;
 $envRoots = ['web' => ['label' => 'Web', 'root' => $webRoot], 'prod' => ['label' => 'Prod', 'root' => $prodRoot]];
+
+/* GitHub: opret repository ud fra skabelon (kræver 'github' og 'ftp' i config.php). */
+$githubConfigured = github_is_configured($config);
+$githubSettings = github_settings($config);
+$githubPrivateDefault = (bool)($config['github']['private'] ?? true);
 
 /* Mapper der aldrig må slettes: skabelonen og admin-mappen selv. */
 $protectedDirs = array_filter([realpath($templateDir), realpath(__DIR__)]);
@@ -287,6 +293,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                     $targets[] = $target;
                 }
 
+                $wantGithub = !empty($_POST['github']);
+                $githubPrivate = !empty($_POST['github_privat']);
+                if ($wantGithub) {
+                    if (!$githubConfigured) {
+                        redirect_with_flash($selfUrl, 'error', "GitHub er ikke sat op i config.php ('github' => token, owner og template).");
+                    }
+                    try {
+                        if (github_repo_exists($githubSettings, $name)) {
+                            redirect_with_flash($selfUrl, 'error', "Der findes allerede et GitHub-repository {$githubSettings['owner']}/{$name}. Intet er oprettet.");
+                        }
+                    } catch (GithubException $e) {
+                        redirect_with_flash($selfUrl, 'error', $e->getMessage() . "\nIntet er oprettet.");
+                    }
+                }
+
                 @set_time_limit(300);
                 try {
                     project_create_from_template($templateReal, $targets);
@@ -309,6 +330,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                         $message .= ' Det er også registreret til deploy.';
                     } else {
                         $message .= ' Det kunne ikke registreres til deploy, fordi Deploy-tabellen ikke kan læses.';
+                    }
+                }
+                if ($wantGithub) {
+                    try {
+                        $result = github_create_project_repo($config, $name, $description, $githubPrivate);
+                        $message .= "\n\nGitHub:\n– " . implode("\n– ", $result['steps'])
+                            . "\nDet første deploy fra GitHub starter nu og lægger filerne i Web/{$name}.";
+                    } catch (Throwable $e) {
+                        redirect_with_flash($selfUrl, 'error', $message . "\n\nGitHub fejlede: " . $e->getMessage()
+                            . "\nMapperne på webhotellet er oprettet. Ret fejlen og gør resten på GitHub i hånden, eller slet projektet og prøv igen.");
                     }
                 }
                 redirect_with_flash($selfUrl, 'ok', $message);
@@ -833,6 +864,20 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                     <input type="checkbox" name="registrer" value="1" checked>
                     <span>Registrér også projektet til deploy</span>
                 </label>
+            <?php endif; ?>
+            <?php if ($githubConfigured): ?>
+                <div style="grid-column:1 / -1; display:flex; flex-wrap:wrap; gap:4px 22px">
+                    <label class="table-option" style="padding:0">
+                        <input type="checkbox" name="github" value="1" checked>
+                        <span>Opret også GitHub-repository <?= h($githubSettings['owner']) ?>/&lt;navn&gt; fra <?= h($githubSettings['template']) ?></span>
+                    </label>
+                    <label class="table-option" style="padding:0">
+                        <input type="checkbox" name="github_privat" value="1" <?= $githubPrivateDefault ? 'checked' : '' ?>>
+                        <span>Privat repository</span>
+                    </label>
+                </div>
+            <?php else: ?>
+                <p class="muted" style="grid-column:1 / -1; margin:0">GitHub er ikke sat op i config.php – der oprettes kun mapper på webhotellet.</p>
             <?php endif; ?>
         </form>
 
