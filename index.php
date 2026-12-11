@@ -350,8 +350,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                 if (!in_array($name, $allSites, true)) {
                     redirect_with_flash($selfUrl, 'error', 'Projektet findes ikke eller kan ikke slettes.');
                 }
-                if (!$envs) {
-                    redirect_with_flash($selfUrl, 'error', 'Vælg mindst ét miljø (Web og/eller Prod).');
+                $deleteGithub = !empty($_POST['slet_github']);
+                if (!$envs && !$deleteGithub) {
+                    redirect_with_flash($selfUrl, 'error', 'Vælg mindst én ting at slette (Web, Prod og/eller GitHub).');
+                }
+                if ($deleteGithub) {
+                    if (!$githubConfigured) {
+                        redirect_with_flash($selfUrl, 'error', 'GitHub er ikke sat op i config.php.');
+                    }
+                    if (!$isVisibleSite($name) || strcasecmp($name, $githubSettings['template']) === 0) {
+                        redirect_with_flash($selfUrl, 'error', "{$name} er beskyttet og kan ikke slettes på GitHub.");
+                    }
+                    try {
+                        if (!github_repo_exists($githubSettings, $name)) {
+                            redirect_with_flash($selfUrl, 'error', "Der findes intet GitHub-repository {$githubSettings['owner']}/{$name}. Intet er slettet.");
+                        }
+                    } catch (GithubException $e) {
+                        redirect_with_flash($selfUrl, 'error', $e->getMessage() . "\nIntet er slettet.");
+                    }
                 }
                 foreach ($envs as $env) {
                     $dir = deploy_project_dir($envRoots[$env]['root'], $name);
@@ -370,6 +386,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
 
                 $code = sprintf('%04d', random_int(0, 9999));
                 $labels = array_map(static fn(string $e): string => $envRoots[$e]['label'], $envs);
+                if ($deleteGithub) {
+                    $labels[] = "GitHub-repository {$githubSettings['owner']}/{$name}";
+                }
                 if (!project_send_code($mail, $name, $labels, $code, $visitorIp, $deleteCodeMinutes)) {
                     redirect_with_flash($selfUrl, 'error', 'Mailen med koden kunne ikke sendes. Intet er slettet.');
                 }
@@ -377,6 +396,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                 $_SESSION['delete_pending'] = [
                     'name'     => $name,
                     'envs'     => $envs,
+                    'github'   => $deleteGithub,
+                    'labels'   => $labels,
                     'hash'     => password_hash($code, PASSWORD_DEFAULT),
                     'expires'  => time() + $deleteCodeMinutes * 60,
                     'attempts' => 0,
@@ -432,10 +453,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                     }
                 }
 
+                $foldersDeleted = (bool)$deleted;
+                if (!empty($pending['github'])) {
+                    if (!$isVisibleSite($name)) {
+                        $errors[] = 'GitHub: repository\'et er beskyttet';
+                    } else {
+                        try {
+                            github_delete_repo($config, $name);
+                            $deleted[] = "GitHub ({$githubSettings['owner']}/{$name})";
+                        } catch (Throwable $e) {
+                            $errors[] = 'GitHub: ' . $e->getMessage();
+                        }
+                    }
+                }
+
                 $message = $deleted
                     ? "Projektet {$name} er slettet fra " . implode(' og ', $deleted) . '.'
                     : "Projektet {$name} blev ikke slettet.";
-                if ($deleted && $deployAvailable) {
+                if ($foldersDeleted && $deployAvailable) {
                     $pdo->prepare("DELETE FROM {$table} WHERE Projektnavn = :p")->execute([':p' => $name]);
                     $message .= ' Det er også fjernet fra deploy-listen.';
                 }
@@ -885,10 +920,10 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         <?php if (is_array($deletePending)): ?>
             <div class="error" style="white-space:normal">
                 Sletning af <strong><?= h((string)$deletePending['name']) ?></strong>
-                fra <?= h(implode(' og ', array_map(static fn($e) => $envRoots[$e]['label'] ?? $e, (array)$deletePending['envs']))) ?>
+                fra <?= h(implode(' og ', (array)($deletePending['labels'] ?? $deletePending['envs']))) ?>
                 venter på bekræftelse. Koden er sendt til <?= h((string)$deletePending['to']) ?>
                 og udløber kl. <?= h(date('H:i', (int)$deletePending['expires'])) ?>.
-                Alle filer i mappen slettes permanent.
+                Alt slettes permanent<?= !empty($deletePending['github']) ? ', også repository\'et på GitHub med hele dets historik' : '' ?>.
             </div>
             <div class="actions">
                 <form method="post" style="display:flex; gap:9px; margin:0">
@@ -921,11 +956,14 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                     <div class="actions" style="margin:6px 0 0">
                         <label class="table-option" style="padding:0"><input type="checkbox" name="miljoer[]" value="web" checked> Web (test)</label>
                         <label class="table-option" style="padding:0"><input type="checkbox" name="miljoer[]" value="prod" checked> Prod</label>
+                        <?php if ($githubConfigured): ?>
+                            <label class="table-option" style="padding:0"><input type="checkbox" name="slet_github" value="1"> GitHub-repository</label>
+                        <?php endif; ?>
                     </div>
                 </div>
                 <div><button type="submit" class="danger">Send kode på mail</button></div>
             </form>
-            <p class="muted">Der sendes en 4-cifret kode til mailadressen i config.php. Mappen slettes først, når koden er indtastet. Projektet fjernes også fra deploy-listen.</p>
+            <p class="muted">Der sendes en 4-cifret kode til mailadressen i config.php. Der slettes først noget, når koden er indtastet. Projektet fjernes også fra deploy-listen.<?php if ($githubConfigured): ?> Afkrydses GitHub-repository, slettes <?= h($githubSettings['owner']) ?>/&lt;projekt&gt; permanent på GitHub.<?php endif; ?></p>
         <?php else: ?>
             <p class="muted">Der er ingen projekter at slette.</p>
         <?php endif; ?>

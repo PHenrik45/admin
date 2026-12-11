@@ -253,3 +253,16 @@ function github_create_project_repo(array $config, string $name, string $descrip
 
     return ['url' => $repoUrl, 'steps' => $steps];
 }
+
+/**
+ * Sletter repository'et owner/<navn> permanent. Skabelon-repo'et kan aldrig slettes.
+ * Kaster GithubException ved fejl (også hvis repo'et ikke findes).
+ */
+function github_delete_repo(array $config, string $name): void
+{
+    $s = github_settings($config);
+    if (strcasecmp($name, $s['template']) === 0) {
+        throw new GithubException('Skabelon-repository\'et kan ikke slettes.');
+    }
+    github_expect($s, 'Slet repository', 'DELETE', github_repo_path($s['owner'], $name), null, [204]);
+}
