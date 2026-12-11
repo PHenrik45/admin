@@ -4,6 +4,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/deploy_lib.php';
 require_once __DIR__ . '/project_lib.php';
 require_once __DIR__ . '/github_lib.php';
+require_once __DIR__ . '/sql_lib.php';
 
 function h(string $value): string
 {
@@ -130,15 +131,27 @@ $deployAvailable = false;
 $deployRows = [];
 $deployError = '';
 
-$loadDeployRows = static function () use (&$pdo, $deployTableName): array {
+/* Kolonner til tabelprefixer (tilføjes med ALTER TABLE, se $prefixAlterSql). */
+$prefixColumns = ['PrefixTest', 'PrefixProd', 'PrefixClaude'];
+$prefixColumnsMissing = false;
+$prefixAlterSql = 'ALTER TABLE ' . quote_identifier($deployTableName) . "\n"
+    . "  ADD COLUMN `PrefixTest`   VARCHAR(64) NOT NULL DEFAULT '' AFTER `EkskluderFoldere`,\n"
+    . "  ADD COLUMN `PrefixProd`   VARCHAR(64) NOT NULL DEFAULT '' AFTER `PrefixTest`,\n"
+    . "  ADD COLUMN `PrefixClaude` VARCHAR(64) NOT NULL DEFAULT '' AFTER `PrefixProd`;";
+
+$loadDeployRows = static function (bool $withPrefixes) use (&$pdo, $deployTableName, $prefixColumns): array {
+    $columns = 'ID, Beskrivelse, Projektnavn, EkskluderFiler, EkskluderFoldere'
+        . ($withPrefixes ? ', ' . implode(', ', $prefixColumns) : '');
     $stmt = $pdo->query(
-        'SELECT ID, Beskrivelse, Projektnavn, EkskluderFiler, EkskluderFoldere FROM '
-        . quote_identifier($deployTableName) . ' ORDER BY Projektnavn'
+        "SELECT {$columns} FROM " . quote_identifier($deployTableName) . ' ORDER BY Projektnavn'
     );
     $rows = [];
     foreach ($stmt->fetchAll() as $row) {
         $row['ID'] = (int)$row['ID'];
         $row['Projektnavn'] = trim((string)$row['Projektnavn']);
+        foreach ($prefixColumns as $column) {
+            $row[$column] = trim((string)($row[$column] ?? ''));
+        }
         $rows[$row['ID']] = $row;
     }
     return $rows;
@@ -146,12 +159,24 @@ $loadDeployRows = static function () use (&$pdo, $deployTableName): array {
 
 if ($isAuthorized) {
     try {
-        $deployRows = $loadDeployRows();
+        $deployRows = $loadDeployRows(true);
         $deployAvailable = true;
     } catch (Throwable $e) {
-        $deployError = 'Deploy-tabellen "' . $deployTableName . '" kunne ikke læses.';
+        // Måske mangler prefix-kolonnerne endnu: prøv uden dem.
+        try {
+            $deployRows = $loadDeployRows(false);
+            $deployAvailable = true;
+            $prefixColumnsMissing = true;
+        } catch (Throwable $e2) {
+            $deployError = 'Deploy-tabellen "' . $deployTableName . '" kunne ikke læses.';
+        }
     }
 }
+
+/* Tilstand for SQL-værktøjerne (udfyldes ved "Vis SQL til produktion"). */
+$dbRowId = isset($_GET['db']) ? (int)$_GET['db'] : 0;
+$sqlInput = '';
+$sqlPreview = null;
 
 /* Projekter der findes i både Web og Prod, men ikke er registreret endnu. */
 $registeredNames = array_map(static fn(array $r): string => $r['Projektnavn'], $deployRows);
@@ -214,6 +239,81 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                 }
                 $pdo->prepare("DELETE FROM {$table} WHERE ID = :id")->execute([':id' => $id]);
                 redirect_with_flash($selfUrl, 'ok', "Projektet {$row['Projektnavn']} er fjernet fra deploy-listen. Ingen filer er slettet.");
+
+            case 'deploy_save_prefixes':
+                if ($row === null) {
+                    redirect_with_flash($selfUrl, 'error', 'Linjen findes ikke.');
+                }
+                if ($prefixColumnsMissing) {
+                    redirect_with_flash($selfUrl, 'error', "Kolonnerne til prefixer mangler i Deploy-tabellen. Kør først:\n" . $prefixAlterSql, ['db' => $id], 'database');
+                }
+                $values = [];
+                foreach (['PrefixTest' => 'prefix_test', 'PrefixProd' => 'prefix_prod', 'PrefixClaude' => 'prefix_claude'] as $column => $field) {
+                    $value = is_string($_POST[$field] ?? null) ? trim($_POST[$field]) : '';
+                    if (!sql_valid_prefix($value)) {
+                        redirect_with_flash($selfUrl, 'error', "Ugyldigt prefix \"{$value}\". Brug kun bogstaver, tal og _ (max 64 tegn).", ['db' => $id], 'database');
+                    }
+                    $values[$column] = $value;
+                }
+                if ($values['PrefixTest'] !== '' && $values['PrefixTest'] === $values['PrefixProd']) {
+                    redirect_with_flash($selfUrl, 'error', 'Test- og produktionsprefix må ikke være ens.', ['db' => $id], 'database');
+                }
+                $pdo->prepare("UPDATE {$table} SET PrefixTest = :t, PrefixProd = :p, PrefixClaude = :c WHERE ID = :id")
+                    ->execute([':t' => $values['PrefixTest'], ':p' => $values['PrefixProd'], ':c' => $values['PrefixClaude'], ':id' => $id]);
+                redirect_with_flash($selfUrl, 'ok', "Prefixer for {$row['Projektnavn']} er gemt.", ['db' => $id], 'database');
+
+            case 'deploy_sql_preview':
+            case 'deploy_sql_execute':
+                if ($row === null) {
+                    redirect_with_flash($selfUrl, 'error', 'Linjen findes ikke.');
+                }
+                $sqlInput = is_string($_POST['claude_sql'] ?? null) ? str_replace("\r\n", "\n", $_POST['claude_sql']) : '';
+                $dbRowId = $id;
+                if ($row['PrefixClaude'] === '' || $row['PrefixProd'] === '') {
+                    redirect_with_flash($selfUrl, 'error', 'Udfyld både Claudes prefix og produktionsprefix for projektet først.', ['db' => $id], 'database');
+                }
+                if (trim($sqlInput) === '') {
+                    redirect_with_flash($selfUrl, 'error', 'Indsæt SQL-koden fra Claude.', ['db' => $id], 'database');
+                }
+                $sqlPreview = sql_process($sqlInput, $row['PrefixClaude'], $row['PrefixProd']);
+                $sqlPreview['fingerprint'] = sql_fingerprint($sqlPreview['statements']);
+                if ($action === 'deploy_sql_preview') {
+                    break; // Vis resultatet på siden – intet udføres.
+                }
+
+                if (!hash_equals($sqlPreview['fingerprint'], (string)($_POST['fingerprint'] ?? ''))) {
+                    redirect_with_flash($selfUrl, 'error', 'SQL-koden eller prefixerne er ændret siden visningen. Intet er udført. Vis SQL igen.', ['db' => $id], 'database');
+                }
+                @set_time_limit(600);
+                $result = sql_execute($pdo, $sqlPreview['statements']);
+                $total = count($sqlPreview['statements']);
+                if ($result['error'] !== null) {
+                    redirect_with_flash($selfUrl, 'error', "{$result['done']} af {$total} sætninger blev udført.\n{$result['error']}\nDe udførte sætninger er ikke rullet tilbage.", ['db' => $id], 'database');
+                }
+                redirect_with_flash($selfUrl, 'ok', "Alle {$total} sætninger er udført på databasen for {$row['Projektnavn']}.", ['db' => $id], 'database');
+
+            case 'deploy_copy_prod_test':
+                if ($row === null) {
+                    redirect_with_flash($selfUrl, 'error', 'Linjen findes ikke.');
+                }
+                $plan = sql_copy_plan(sql_base_tables($pdo), $row['PrefixProd'], $row['PrefixTest']);
+                if ($plan['error'] !== '' || !$plan['pairs']) {
+                    redirect_with_flash($selfUrl, 'error', $plan['error'] ?: 'Der er ingen produktionstabeller at kopiere.', ['db' => $id], 'database');
+                }
+                if (!hash_equals(sql_fingerprint($plan['statements']), (string)($_POST['fingerprint'] ?? ''))) {
+                    redirect_with_flash($selfUrl, 'error', 'Tabellerne eller prefixerne er ændret siden visningen. Intet er udført. Se planen igen.', ['db' => $id], 'database');
+                }
+                @set_time_limit(0);
+                $result = sql_execute($pdo, $plan['statements']);
+                if ($result['error'] !== null) {
+                    // Sørg for at fremmednøgletjek altid slås til igen.
+                    try {
+                        $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
+                    } catch (Throwable $ignored) {
+                    }
+                    redirect_with_flash($selfUrl, 'error', "Kopieringen stoppede. {$result['done']} af " . count($plan['statements']) . " sætninger blev udført.\n{$result['error']}", ['db' => $id], 'database');
+                }
+                redirect_with_flash($selfUrl, 'ok', count($plan['pairs']) . " produktionstabeller er kopieret til test for {$row['Projektnavn']}.", ['db' => $id], 'database');
 
             case 'deploy_save_excludes':
                 if ($row === null) {
@@ -494,6 +594,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
 $flash = $_SESSION['flash'] ?? null;
 unset($_SESSION['flash']);
 
+/* Database-værktøjer for et projekt (?db=ID). */
+$dbRow = $deployAvailable ? ($deployRows[$dbRowId] ?? null) : null;
+$dbTables = [];
+$copyPlan = null;
+$dbToolError = '';
+if ($dbRow !== null && !$prefixColumnsMissing) {
+    try {
+        $dbTables = sql_base_tables($pdo);
+        if ($dbRow['PrefixProd'] !== '' || $dbRow['PrefixTest'] !== '') {
+            $copyPlan = sql_copy_plan($dbTables, $dbRow['PrefixProd'], $dbRow['PrefixTest']);
+        }
+    } catch (Throwable $e) {
+        $dbToolError = 'Tabellerne i databasen kunne ikke læses: ' . $e->getMessage();
+    }
+}
+$dbTableSet = array_flip($dbTables);
+
 /* Sletning der venter på kode fra mail. */
 $deletePending = $_SESSION['delete_pending'] ?? null;
 if (is_array($deletePending) && time() > (int)$deletePending['expires']) {
@@ -726,6 +843,15 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         table.list th, table.list td { text-align:left; padding:8px; border-bottom:1px solid var(--line); vertical-align:top; }
         table.list th { font-size:13px; color:var(--muted); font-weight:600; }
         .paths { font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; white-space:pre-line; }
+        .prefix-form { display:grid; grid-template-columns:repeat(3,minmax(150px,1fr)) auto; gap:10px; align-items:end; margin-top:8px; }
+        .prefix-form label { display:block; font-size:13px; font-weight:600; margin-bottom:4px; }
+        .prefix-form input[type="text"] { max-width:none; }
+        textarea.sql-input { min-height:220px; background:#fff; color:var(--text); }
+        .sql-preview { margin-top:14px; padding:14px; border:2px solid #f3c4bf; border-radius:10px; background:#fffafa; }
+        ol.sql-list { margin:8px 0; padding-left:34px; font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; color:var(--muted); }
+        ol.sql-list li { margin:0 0 8px; }
+        ol.sql-list pre { margin:0; padding:9px 11px; background:#101820; color:#e7edf5; border-radius:7px; white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; }
+        code { font:13px ui-monospace,SFMono-Regular,Consolas,monospace; background:#eef1f5; padding:1px 5px; border-radius:4px; }
         .add-form { display:grid; grid-template-columns:minmax(180px,1fr) minmax(180px,2fr) auto; gap:10px; align-items:end; margin-top:16px; }
         .add-form label { display:block; font-size:13px; font-weight:600; margin-bottom:4px; }
         .tree { max-height:520px; overflow:auto; border:1px solid var(--line); border-radius:8px; padding:6px 0; font:13px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace; }
@@ -735,7 +861,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         .tree .folder { font-weight:600; }
         details summary { cursor:pointer; }
         details ul { margin:6px 0 0; padding-left:18px; max-height:200px; overflow:auto; font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; }
-        @media (max-width:700px) { body { padding:14px; } .card { padding:15px; } h1 { font-size:23px; } .add-form { grid-template-columns:1fr; } }
+        @media (max-width:700px) { body { padding:14px; } .card { padding:15px; } h1 { font-size:23px; } .add-form, .prefix-form { grid-template-columns:1fr; } }
     </style>
 </head>
 <body>
@@ -832,6 +958,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                             <td>
                                 <div class="actions" style="margin:0">
                                     <a class="button secondary small" href="?edit=<?= (int)$row['ID'] ?>#udelad">Udeladelser</a>
+                                    <a class="button secondary small" href="?db=<?= (int)$row['ID'] ?>#database">Database</a>
                                     <form method="post" onsubmit="return confirm(<?= h(json_encode("Fjern {$row['Projektnavn']} fra deploy-listen?\nDer slettes ingen filer.", JSON_UNESCAPED_UNICODE)) ?>);" style="margin:0">
                                         <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
                                         <input type="hidden" name="action" value="deploy_remove">
@@ -968,6 +1095,130 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             <p class="muted">Der er ingen projekter at slette.</p>
         <?php endif; ?>
     </section>
+
+    <?php if ($dbRow !== null): ?>
+    <section class="card" id="database">
+        <h2>Database – <?= h($dbRow['Projektnavn']) ?></h2>
+        <?php if ($prefixColumnsMissing): ?>
+            <div class="error">Kolonnerne til tabelprefixer mangler i Deploy-tabellen. Kør denne SQL i databasen (fx i phpMyAdmin) og genindlæs siden:</div>
+            <ol class="sql-list"><li><pre><?= h($prefixAlterSql) ?></pre></li></ol>
+        <?php else: ?>
+            <?php if ($dbToolError !== ''): ?><div class="error"><?= h($dbToolError) ?></div><?php endif; ?>
+
+            <h3>Tabelprefixer</h3>
+            <form method="post" class="prefix-form">
+                <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                <input type="hidden" name="action" value="deploy_save_prefixes">
+                <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
+                <div>
+                    <label for="prefix_test">Testprefix</label>
+                    <input type="text" id="prefix_test" name="prefix_test" value="<?= h($dbRow['PrefixTest']) ?>" maxlength="64" pattern="[A-Za-z0-9_]*" placeholder="Fx test_hnp_">
+                </div>
+                <div>
+                    <label for="prefix_prod">Produktionsprefix</label>
+                    <input type="text" id="prefix_prod" name="prefix_prod" value="<?= h($dbRow['PrefixProd']) ?>" maxlength="64" pattern="[A-Za-z0-9_]*" placeholder="Fx hnp_">
+                </div>
+                <div>
+                    <label for="prefix_claude">Claudes prefix (fjernes)</label>
+                    <input type="text" id="prefix_claude" name="prefix_claude" value="<?= h($dbRow['PrefixClaude']) ?>" maxlength="64" pattern="[A-Za-z0-9_]*" placeholder="Fx tbl_">
+                </div>
+                <div><button type="submit">Gem prefixer</button></div>
+            </form>
+
+            <h3 style="margin-top:26px">SQL fra Claude → produktion</h3>
+            <?php if ($dbRow['PrefixClaude'] === '' || $dbRow['PrefixProd'] === ''): ?>
+                <p class="muted">Udfyld Claudes prefix og produktionsprefix ovenfor for at bruge denne funktion.</p>
+            <?php else: ?>
+                <p class="muted">
+                    Tabelnavne der starter med <code><?= h($dbRow['PrefixClaude']) ?></code> får i stedet prefixet <code><?= h($dbRow['PrefixProd']) ?></code>.
+                    Tekst i anførselstegn og kommentarer ændres ikke. Intet udføres, før du har set resultatet og trykket på knappen.
+                </p>
+                <form method="post">
+                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                    <input type="hidden" name="action" value="deploy_sql_preview">
+                    <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
+                    <textarea name="claude_sql" class="sql-input" spellcheck="false" placeholder="Indsæt SQL-koden fra Claude her"><?= h($sqlInput) ?></textarea>
+                    <div class="actions"><button type="submit" class="secondary">Vis SQL til produktion</button></div>
+                </form>
+
+                <?php if ($sqlPreview !== null): ?>
+                    <?php $statementCount = count($sqlPreview['statements']); ?>
+                    <div class="sql-preview">
+                        <p><strong>Denne SQL udføres på databasen (<?= $statementCount ?> <?= $statementCount === 1 ? 'sætning' : 'sætninger' ?>):</strong></p>
+                        <?php if ($sqlPreview['tables']): ?>
+                            <p class="muted">Tabeller efter omdøbning:
+                                <?php foreach ($sqlPreview['tables'] as $t): ?>
+                                    <span class="badge <?= isset($dbTableSet[$t]) ? 'warn' : 'ok' ?>"><?= h($t) ?> – <?= isset($dbTableSet[$t]) ? 'findes' : 'ny' ?></span>
+                                <?php endforeach; ?>
+                            </p>
+                        <?php else: ?>
+                            <div class="error">Der blev ikke fundet nogen navne, der starter med <?= h($dbRow['PrefixClaude']) ?>. Tjek Claudes prefix.</div>
+                        <?php endif; ?>
+                        <ol class="sql-list">
+                            <?php foreach ($sqlPreview['statements'] as $statement): ?>
+                                <li><pre><?= h($statement) ?>;</pre></li>
+                            <?php endforeach; ?>
+                        </ol>
+                        <?php if ($statementCount > 0): ?>
+                            <form method="post" onsubmit="return confirm(<?= h(json_encode("Udfør {$statementCount} SQL-sætninger på databasen?\nÆndringer af tabeller kan ikke rulles tilbage.", JSON_UNESCAPED_UNICODE)) ?>);">
+                                <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                <input type="hidden" name="action" value="deploy_sql_execute">
+                                <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
+                                <input type="hidden" name="claude_sql" value="<?= h($sqlInput) ?>">
+                                <input type="hidden" name="fingerprint" value="<?= h($sqlPreview['fingerprint']) ?>">
+                                <div class="actions"><button type="submit" class="danger">Udfør <?= $statementCount ?> <?= $statementCount === 1 ? 'sætning' : 'sætninger' ?> på databasen</button></div>
+                            </form>
+                        <?php endif; ?>
+                    </div>
+                <?php endif; ?>
+            <?php endif; ?>
+
+            <h3 style="margin-top:26px">Kopiér produktion → test</h3>
+            <?php if ($copyPlan === null): ?>
+                <p class="muted">Udfyld test- og produktionsprefix ovenfor for at bruge denne funktion.</p>
+            <?php elseif ($copyPlan['error'] !== ''): ?>
+                <p class="muted"><?= h($copyPlan['error']) ?></p>
+            <?php elseif (!$copyPlan['pairs']): ?>
+                <p class="muted">Der er ingen tabeller, der starter med <?= h($dbRow['PrefixProd']) ?>.</p>
+            <?php else: ?>
+                <p class="muted">
+                    Alle tabeller med prefixet <code><?= h($dbRow['PrefixProd']) ?></code> kopieres fuldstændigt (struktur og data) til tabeller med prefixet <code><?= h($dbRow['PrefixTest']) ?></code>.
+                    Eksisterende testtabeller slettes først. Testtabeller uden en tilsvarende produktionstabel røres ikke.
+                    <code>CREATE TABLE … LIKE</code> kopierer kolonner og indeks, men ikke fremmednøgler og triggere.
+                </p>
+                <table class="list">
+                    <thead><tr><th>Produktionstabel</th><th>Testtabel</th><th></th></tr></thead>
+                    <tbody>
+                    <?php foreach ($copyPlan['pairs'] as [$prod, $test, $testExists]): ?>
+                        <tr>
+                            <td class="paths"><?= h($prod) ?></td>
+                            <td class="paths"><?= h($test) ?></td>
+                            <td><span class="badge <?= $testExists ? 'warn' : 'ok' ?>"><?= $testExists ? 'slettes og genskabes' : 'oprettes' ?></span></td>
+                        </tr>
+                    <?php endforeach; ?>
+                    </tbody>
+                </table>
+                <?php if ($copyPlan['skipped']): ?>
+                    <p class="muted">Springes over: <?= h(implode('; ', $copyPlan['skipped'])) ?></p>
+                <?php endif; ?>
+                <p style="margin-top:14px"><strong>Denne SQL udføres (<?= count($copyPlan['statements']) ?> sætninger):</strong></p>
+                <ol class="sql-list">
+                    <?php foreach ($copyPlan['statements'] as $statement): ?>
+                        <li><pre><?= h($statement) ?>;</pre></li>
+                    <?php endforeach; ?>
+                </ol>
+                <form method="post" onsubmit="return confirm(<?= h(json_encode('Slet ' . count(array_filter($copyPlan['pairs'], static fn($p) => $p[2])) . ' testtabeller og kopiér ' . count($copyPlan['pairs']) . " produktionstabeller til test?\nData i testtabellerne går tabt.", JSON_UNESCAPED_UNICODE)) ?>);">
+                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                    <input type="hidden" name="action" value="deploy_copy_prod_test">
+                    <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
+                    <input type="hidden" name="fingerprint" value="<?= h(sql_fingerprint($copyPlan['statements'])) ?>">
+                    <div class="actions"><button type="submit" class="danger">Kopiér <?= count($copyPlan['pairs']) ?> produktionstabeller til test</button></div>
+                </form>
+            <?php endif; ?>
+        <?php endif; ?>
+        <div class="actions"><a class="button secondary" href="<?= h($selfUrl) ?>">Luk</a></div>
+    </section>
+    <?php endif; ?>
 
     <?php if ($editRow !== null): ?>
     <form method="post" class="card" id="udelad">
