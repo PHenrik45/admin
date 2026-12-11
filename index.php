@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/deploy_lib.php';
+require_once __DIR__ . '/project_lib.php';
 
 function h(string $value): string
 {
@@ -13,6 +14,7 @@ function quote_identifier(string $name): string
     return '`' . str_replace('`', '``', $name) . '`';
 }
 
+date_default_timezone_set('Europe/Copenhagen');
 session_start();
 if (empty($_SESSION['csrf'])) {
     $_SESSION['csrf'] = bin2hex(random_bytes(32));
@@ -21,10 +23,10 @@ $csrfToken = (string)$_SESSION['csrf'];
 
 $selfUrl = strtok($_SERVER['REQUEST_URI'] ?? ($_SERVER['SCRIPT_NAME'] ?? ''), '?') ?: '';
 
-function redirect_with_flash(string $url, string $type, string $text, array $query = []): void
+function redirect_with_flash(string $url, string $type, string $text, array $query = [], string $anchor = ''): void
 {
     $_SESSION['flash'] = ['type' => $type, 'text' => $text];
-    header('Location: ' . $url . ($query ? '?' . http_build_query($query) : ''), true, 303);
+    header('Location: ' . $url . ($query ? '?' . http_build_query($query) : '') . ($anchor !== '' ? '#' . $anchor : ''), true, 303);
     exit;
 }
 
@@ -86,6 +88,15 @@ $hiddenSites = array_map('strtolower', array_merge(
 $isVisibleSite = static fn(string $d): bool => !in_array(strtolower($d), $hiddenSites, true);
 
 $websites = array_values(array_filter(deploy_list_dirs($webRoot), $isVisibleSite));
+
+/* Skabelon til nye projekter. Kan overstyres med $config['paths']['template']. */
+$templateDir = (string)($config['paths']['template'] ?? rtrim($webRoot, '/\\') . DIRECTORY_SEPARATOR . 'GitPHPTemplate');
+$deleteCodeMinutes = 10;
+$deleteMaxAttempts = 5;
+$envRoots = ['web' => ['label' => 'Web', 'root' => $webRoot], 'prod' => ['label' => 'Prod', 'root' => $prodRoot]];
+
+/* Mapper der aldrig må slettes: skabelonen og admin-mappen selv. */
+$protectedDirs = array_filter([realpath($templateDir), realpath(__DIR__)]);
 
 /*
  * IP allowlist: only IP addresses present in the table mapped as
@@ -155,7 +166,7 @@ $suggestions = array_values(array_filter(
 
 $action = $_POST['action'] ?? '';
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '') {
-    if (!$isAuthorized || !$deployAvailable) {
+    if (!$isAuthorized) {
         http_response_code(403);
         exit('Adgang nægtet.');
     }
@@ -166,6 +177,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
     $id = (int)($_POST['id'] ?? 0);
     $row = $deployRows[$id] ?? null;
     $table = quote_identifier($deployTableName);
+
+    if (str_starts_with($action, 'deploy_') && !$deployAvailable) {
+        redirect_with_flash($selfUrl, 'error', $deployError ?: 'Deploy-tabellen er ikke tilgængelig.');
+    }
 
     try {
         switch ($action) {
@@ -245,6 +260,163 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                 }
                 redirect_with_flash($selfUrl, 'ok', "{$name} er deployet: {$result['copied']} filer kopieret til produktion.");
 
+            case 'project_create':
+                $name = is_string($_POST['nyt_navn'] ?? null) ? trim($_POST['nyt_navn']) : '';
+                $description = is_string($_POST['beskrivelse'] ?? null) ? trim($_POST['beskrivelse']) : '';
+                if (!project_is_valid_new_name($name)) {
+                    redirect_with_flash($selfUrl, 'error', 'Ugyldigt projektnavn. Brug kun bogstaver (a-z), tal, - og _ (max 64 tegn).');
+                }
+                if (!$isVisibleSite($name)) {
+                    redirect_with_flash($selfUrl, 'error', "Navnet {$name} er reserveret og kan ikke bruges.");
+                }
+                $templateReal = realpath($templateDir);
+                if ($templateReal === false || !is_dir($templateReal)) {
+                    redirect_with_flash($selfUrl, 'error', 'Skabelonmappen findes ikke: ' . $templateDir);
+                }
+                $targets = [];
+                foreach ($envRoots as $env) {
+                    $rootReal = realpath($env['root']);
+                    if ($rootReal === false || !is_dir($rootReal)) {
+                        redirect_with_flash($selfUrl, 'error', "Mappen {$env['label']} findes ikke: {$env['root']}");
+                    }
+                    $existing = array_map('strtolower', deploy_list_dirs($rootReal));
+                    $target = $rootReal . DIRECTORY_SEPARATOR . $name;
+                    if (file_exists($target) || in_array(strtolower($name), $existing, true)) {
+                        redirect_with_flash($selfUrl, 'error', "Der findes allerede et projekt med navnet {$name} i {$env['label']}.");
+                    }
+                    $targets[] = $target;
+                }
+
+                @set_time_limit(300);
+                try {
+                    project_create_from_template($templateReal, $targets);
+                } catch (Throwable $e) {
+                    redirect_with_flash($selfUrl, 'error', 'Projektet kunne ikke oprettes: ' . $e->getMessage() . "\nIntet er oprettet.");
+                }
+
+                $message = "Projektet {$name} er oprettet i Web og Prod ud fra skabelonen.";
+                if (!empty($_POST['registrer'])) {
+                    if ($deployAvailable) {
+                        $pdo->prepare(
+                            "INSERT INTO {$table} (Beskrivelse, Projektnavn, EkskluderFiler, EkskluderFoldere)
+                             VALUES (:b, :p, :f, :d)"
+                        )->execute([
+                            ':b' => $description,
+                            ':p' => $name,
+                            ':f' => deploy_format_list(DEPLOY_FORCED_FILES),
+                            ':d' => '',
+                        ]);
+                        $message .= ' Det er også registreret til deploy.';
+                    } else {
+                        $message .= ' Det kunne ikke registreres til deploy, fordi Deploy-tabellen ikke kan læses.';
+                    }
+                }
+                redirect_with_flash($selfUrl, 'ok', $message);
+
+            case 'project_delete_request':
+                $name = is_string($_POST['slet_navn'] ?? null) ? $_POST['slet_navn'] : '';
+                $envs = array_values(array_intersect(array_keys($envRoots), array_filter((array)($_POST['miljoer'] ?? []), 'is_string')));
+                if (!in_array($name, $allSites, true)) {
+                    redirect_with_flash($selfUrl, 'error', 'Projektet findes ikke eller kan ikke slettes.');
+                }
+                if (!$envs) {
+                    redirect_with_flash($selfUrl, 'error', 'Vælg mindst ét miljø (Web og/eller Prod).');
+                }
+                foreach ($envs as $env) {
+                    $dir = deploy_project_dir($envRoots[$env]['root'], $name);
+                    if ($dir === null) {
+                        redirect_with_flash($selfUrl, 'error', "{$name} findes ikke i {$envRoots[$env]['label']}.");
+                    }
+                    if (in_array(realpath($dir), $protectedDirs, true)) {
+                        redirect_with_flash($selfUrl, 'error', "{$name} er beskyttet og kan ikke slettes.");
+                    }
+                }
+
+                $mail = is_array($config['mail'] ?? null) ? $config['mail'] : [];
+                if (empty($mail['aktiv']) || trim((string)($mail['til'] ?? '')) === '') {
+                    redirect_with_flash($selfUrl, 'error', "Mail er ikke sat op i config.php ('mail' => 'aktiv' og 'til'). Sletning kræver en kode på mail.");
+                }
+
+                $code = sprintf('%04d', random_int(0, 9999));
+                $labels = array_map(static fn(string $e): string => $envRoots[$e]['label'], $envs);
+                if (!project_send_code($mail, $name, $labels, $code, $visitorIp, $deleteCodeMinutes)) {
+                    redirect_with_flash($selfUrl, 'error', 'Mailen med koden kunne ikke sendes. Intet er slettet.');
+                }
+
+                $_SESSION['delete_pending'] = [
+                    'name'     => $name,
+                    'envs'     => $envs,
+                    'hash'     => password_hash($code, PASSWORD_DEFAULT),
+                    'expires'  => time() + $deleteCodeMinutes * 60,
+                    'attempts' => 0,
+                    'to'       => project_mask_emails((string)$mail['til']),
+                ];
+                redirect_with_flash($selfUrl, 'ok', 'En 4-cifret kode er sendt til ' . project_mask_emails((string)$mail['til']) . '. Indtast den for at bekræfte sletningen.', [], 'slet');
+
+            case 'project_delete_confirm':
+                $pending = $_SESSION['delete_pending'] ?? null;
+                if (!is_array($pending)) {
+                    redirect_with_flash($selfUrl, 'error', 'Der er ingen sletning, der venter på bekræftelse.');
+                }
+                if (time() > (int)$pending['expires']) {
+                    unset($_SESSION['delete_pending']);
+                    redirect_with_flash($selfUrl, 'error', 'Koden er udløbet. Intet er slettet. Start forfra.');
+                }
+                $code = is_string($_POST['kode'] ?? null) ? trim($_POST['kode']) : '';
+                if (!preg_match('/^\d{4}$/', $code) || !password_verify($code, (string)$pending['hash'])) {
+                    $pending['attempts'] = (int)$pending['attempts'] + 1;
+                    if ($pending['attempts'] >= $deleteMaxAttempts) {
+                        unset($_SESSION['delete_pending']);
+                        redirect_with_flash($selfUrl, 'error', 'For mange forkerte forsøg. Intet er slettet. Start forfra.');
+                    }
+                    $_SESSION['delete_pending'] = $pending;
+                    $left = $deleteMaxAttempts - $pending['attempts'];
+                    redirect_with_flash($selfUrl, 'error', "Forkert kode. Du har {$left} forsøg tilbage.", [], 'slet');
+                }
+                unset($_SESSION['delete_pending']);
+
+                $name = (string)$pending['name'];
+                @set_time_limit(300);
+                $deleted = [];
+                $errors = [];
+                foreach ((array)$pending['envs'] as $env) {
+                    if (!isset($envRoots[$env])) {
+                        continue;
+                    }
+                    $label = $envRoots[$env]['label'];
+                    $dir = deploy_project_dir($envRoots[$env]['root'], $name);
+                    if ($dir === null) {
+                        $errors[] = "{$label}: mappen findes ikke længere";
+                        continue;
+                    }
+                    if (!$isVisibleSite($name) || in_array(realpath($dir), $protectedDirs, true)) {
+                        $errors[] = "{$label}: mappen er beskyttet";
+                        continue;
+                    }
+                    try {
+                        project_delete_tree($dir);
+                        $deleted[] = $label;
+                    } catch (Throwable $e) {
+                        $errors[] = "{$label}: " . $e->getMessage();
+                    }
+                }
+
+                $message = $deleted
+                    ? "Projektet {$name} er slettet fra " . implode(' og ', $deleted) . '.'
+                    : "Projektet {$name} blev ikke slettet.";
+                if ($deleted && $deployAvailable) {
+                    $pdo->prepare("DELETE FROM {$table} WHERE Projektnavn = :p")->execute([':p' => $name]);
+                    $message .= ' Det er også fjernet fra deploy-listen.';
+                }
+                if ($errors) {
+                    redirect_with_flash($selfUrl, 'error', $message . "\nFejl:\n" . implode("\n", $errors));
+                }
+                redirect_with_flash($selfUrl, 'ok', $message);
+
+            case 'project_delete_cancel':
+                unset($_SESSION['delete_pending']);
+                redirect_with_flash($selfUrl, 'ok', 'Sletningen er annulleret. Intet er slettet.');
+
             default:
                 redirect_with_flash($selfUrl, 'error', 'Ukendt handling.');
         }
@@ -255,6 +427,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
 
 $flash = $_SESSION['flash'] ?? null;
 unset($_SESSION['flash']);
+
+/* Sletning der venter på kode fra mail. */
+$deletePending = $_SESSION['delete_pending'] ?? null;
+if (is_array($deletePending) && time() > (int)$deletePending['expires']) {
+    unset($_SESSION['delete_pending']);
+    $deletePending = null;
+}
 
 /* Status (forskelle mellem test og prod) for hvert registreret projekt. */
 $deployStatus = [];
@@ -445,6 +624,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         main { max-width:1100px; margin:0 auto; }
         h1 { margin:0 0 6px; font-size:28px; }
         h2 { margin:0 0 14px; font-size:20px; }
+        h3 { margin:0 0 6px; font-size:16px; }
         .intro { margin:0 0 22px; color:var(--muted); }
         .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px; margin:0 0 20px; }
         .sites { display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:10px; }
@@ -624,6 +804,85 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             <?php else: ?>
                 <p class="muted">Ingen nye forslag – alle mapper der findes i både Web og Prod er registreret.</p>
             <?php endif; ?>
+        <?php endif; ?>
+    </section>
+
+    <section class="card" id="projekter">
+        <h2>Projekter – opret og slet</h2>
+
+        <h3>Opret nyt projekt</h3>
+        <p class="muted">
+            Kopierer skabelonen <?= h($templateDir) ?><?= is_dir($templateDir) ? '' : ' (findes ikke!)' ?>
+            til både Web/&lt;navn&gt; og Prod/&lt;navn&gt;. <?= h(implode(' og ', PROJECT_COPY_SKIP)) ?> kopieres ikke.
+        </p>
+        <form method="post" class="add-form" style="margin-top:8px">
+            <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+            <input type="hidden" name="action" value="project_create">
+            <div>
+                <label for="nyt_navn">Projektnavn</label>
+                <input type="text" id="nyt_navn" name="nyt_navn" required maxlength="64"
+                       pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}" title="Bogstaver (a-z), tal, - og _" placeholder="Fx MitNyeSite">
+            </div>
+            <div>
+                <label for="ny_beskrivelse">Beskrivelse</label>
+                <input type="text" id="ny_beskrivelse" name="beskrivelse" maxlength="1000">
+            </div>
+            <div><button type="submit">Opret projekt</button></div>
+            <?php if ($deployAvailable): ?>
+                <label class="table-option" style="padding:0; grid-column:1 / -1">
+                    <input type="checkbox" name="registrer" value="1" checked>
+                    <span>Registrér også projektet til deploy</span>
+                </label>
+            <?php endif; ?>
+        </form>
+
+        <h3 id="slet" style="margin-top:28px">Slet projekt</h3>
+        <?php if (is_array($deletePending)): ?>
+            <div class="error" style="white-space:normal">
+                Sletning af <strong><?= h((string)$deletePending['name']) ?></strong>
+                fra <?= h(implode(' og ', array_map(static fn($e) => $envRoots[$e]['label'] ?? $e, (array)$deletePending['envs']))) ?>
+                venter på bekræftelse. Koden er sendt til <?= h((string)$deletePending['to']) ?>
+                og udløber kl. <?= h(date('H:i', (int)$deletePending['expires'])) ?>.
+                Alle filer i mappen slettes permanent.
+            </div>
+            <div class="actions">
+                <form method="post" style="display:flex; gap:9px; margin:0">
+                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                    <input type="hidden" name="action" value="project_delete_confirm">
+                    <input type="text" name="kode" required inputmode="numeric" pattern="\d{4}" maxlength="4"
+                           autocomplete="one-time-code" placeholder="4-cifret kode" style="max-width:150px" autofocus>
+                    <button type="submit" class="danger">Slet permanent</button>
+                </form>
+                <form method="post" style="margin:0">
+                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                    <input type="hidden" name="action" value="project_delete_cancel">
+                    <button type="submit" class="secondary">Annullér</button>
+                </form>
+            </div>
+        <?php elseif ($allSites): ?>
+            <form method="post" class="add-form" style="margin-top:8px">
+                <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                <input type="hidden" name="action" value="project_delete_request">
+                <div>
+                    <label for="slet_navn">Projekt</label>
+                    <select id="slet_navn" name="slet_navn" required>
+                        <?php foreach ($allSites as $s): ?>
+                            <option value="<?= h($s) ?>"><?= h($s) ?></option>
+                        <?php endforeach; ?>
+                    </select>
+                </div>
+                <div>
+                    <label>Slet fra</label>
+                    <div class="actions" style="margin:6px 0 0">
+                        <label class="table-option" style="padding:0"><input type="checkbox" name="miljoer[]" value="web" checked> Web (test)</label>
+                        <label class="table-option" style="padding:0"><input type="checkbox" name="miljoer[]" value="prod" checked> Prod</label>
+                    </div>
+                </div>
+                <div><button type="submit" class="danger">Send kode på mail</button></div>
+            </form>
+            <p class="muted">Der sendes en 4-cifret kode til mailadressen i config.php. Mappen slettes først, når koden er indtastet. Projektet fjernes også fra deploy-listen.</p>
+        <?php else: ?>
+            <p class="muted">Der er ingen projekter at slette.</p>
         <?php endif; ?>
     </section>
 
