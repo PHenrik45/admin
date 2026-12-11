@@ -25,20 +25,39 @@ function sql_is_word_char(string $c): bool
 }
 
 /**
- * Gennemløber SQL'en. Navne (med eller uden backticks) der starter med $from
- * omdøbes til $to + resten. Tekst i '...', "..." og kommentarer røres ikke.
- * Deler samtidig op i sætninger ved ; uden for tekst og kommentarer.
+ * Gennemløber SQL'en og giver tabelnavne der starter med $from prefixet $to i stedet.
+ * Kun navne på tabelpladser ændres: efter FROM, JOIN, INTO, TABLE, TABLES, REFERENCES,
+ * LIKE, VIEW, UPDATE (som første ord), CREATE/DROP INDEX … ON, RENAME … TO, samt navne
+ * foran et punktum (tbl_budget.id). Kolonner, aliaser, tekst i '...' / "..." og
+ * kommentarer ændres ikke. Deler samtidig op i sætninger ved ; uden for tekst og kommentarer.
  *
- * Returnerer ['statements' => string[], 'tables' => string[] (omdøbte navne)].
+ * Returnerer ['statements' => string[], 'tables' => string[] (nye tabelnavne),
+ *             'untouched' => string[] (navne med prefixet der ikke var tabelnavne)].
  */
 function sql_process(string $sql, string $from = '', string $to = ''): array
 {
     $len = strlen($sql);
     $i = 0;
-    $stmt = '';
-    $hasCode = false;
     $statements = [];
     $tables = [];
+    $untouched = [];
+
+    // Tilstand pr. sætning
+    $stmt = '';
+    $hasCode = false;
+    $firstWord = null;     // første ord i sætningen (store bogstaver)
+    $wordCount = 0;
+    $indexOrTrigger = false; // CREATE/DROP INDEX|TRIGGER … ON <tabel>
+    $expect = false;       // næste navn er et tabelnavn
+    $list = null;          // efter et tabelnavn: 'afterTable' | 'afterAs' | 'afterAlias'
+    $depth = 0;            // parentesniveau
+    $selectAt = [];        // niveauer hvor SELECT/DELETE er set (FROM er så en tabelplads)
+
+    $skipWords = ['TABLE', 'IF', 'NOT', 'EXISTS', 'ONLY', 'LOW_PRIORITY', 'HIGH_PRIORITY', 'DELAYED', 'IGNORE', 'QUICK', 'TEMPORARY', 'TO', 'AS'];
+    $cancelWords = ['COLUMN', 'INDEX', 'KEY', 'CONSTRAINT', 'PRIMARY', 'UNIQUE', 'FOREIGN', 'FULLTEXT', 'SPATIAL'];
+
+    $hasPrefix = static fn(string $name): bool =>
+        $from !== '' && strlen($name) > strlen($from) && strncasecmp($name, $from, strlen($from)) === 0;
 
     $emit = static function (string $s, bool $code) use (&$stmt, &$hasCode): void {
         $stmt .= $s;
@@ -46,19 +65,121 @@ function sql_process(string $sql, string $from = '', string $to = ''): array
             $hasCode = true;
         }
     };
-    $flush = static function () use (&$stmt, &$hasCode, &$statements): void {
+    $flush = static function () use (&$stmt, &$hasCode, &$statements, &$firstWord, &$wordCount, &$indexOrTrigger, &$expect, &$list, &$depth, &$selectAt): void {
         if ($hasCode) {
             $statements[] = trim($stmt);
         }
         $stmt = '';
         $hasCode = false;
+        $firstWord = null;
+        $wordCount = 0;
+        $indexOrTrigger = false;
+        $expect = false;
+        $list = null;
+        $depth = 0;
+        $selectAt = [];
     };
-    $rename = static function (string $name) use ($from, $to, &$tables): string {
-        $n = strlen($from);
-        if ($from !== '' && strlen($name) > $n && strncasecmp($name, $from, $n) === 0) {
-            $new = $to . substr($name, $n);
+    $endTableContext = static function () use (&$expect, &$list): void {
+        $expect = false;
+        $list = null;
+    };
+
+    /** Behandler et navn/ord og returnerer det (evt. omdøbt). */
+    $identifier = static function (string $name, bool $quoted, bool $nextIsDot) use (
+        &$firstWord, &$wordCount, &$indexOrTrigger, &$expect, &$list, &$depth, &$selectAt,
+        &$tables, &$untouched, $skipWords, $cancelWords, $hasPrefix, $from, $to
+    ): string {
+        $upper = $quoted ? '' : strtoupper($name);
+        if (!$quoted) {
+            $wordCount++;
+            if ($firstWord === null) {
+                $firstWord = $upper;
+            }
+            if (ctype_digit($name[0])) {
+                $expect = false;
+                $list = null;
+                return $name;
+            }
+        }
+
+        $isTable = false;
+        if ($expect) {
+            if (!$quoted && in_array($upper, $skipWords, true)) {
+                return $name;
+            }
+            if (!$quoted && in_array($upper, $cancelWords, true)) {
+                $expect = false;
+                return $name;
+            }
+            if ($nextIsDot) {
+                return $name; // databasenavn – tabelnavnet følger efter punktummet
+            }
+            $isTable = true;
+            $expect = false;
+            $list = 'afterTable';
+        } elseif ($list !== null) {
+            if ($list === 'afterTable' && $upper === 'AS') {
+                $list = 'afterAs';
+                return $name;
+            }
+            $list = ($list === 'afterTable' || $list === 'afterAs') ? 'afterAlias' : null;
+        }
+
+        if (!$quoted && !$isTable) {
+            $introducesTable = false;
+            switch ($upper) {
+                case 'TABLE':
+                case 'TABLES':
+                case 'JOIN':
+                case 'INTO':
+                case 'REFERENCES':
+                case 'VIEW':
+                case 'LIKE':
+                    $introducesTable = true;
+                    break;
+                case 'FROM':
+                    // FROM inde i fx EXTRACT(YEAR FROM kolonne) er ikke en tabelplads.
+                    $introducesTable = $depth === 0 || !empty($selectAt[$depth]);
+                    break;
+                case 'UPDATE':
+                case 'TRUNCATE':
+                case 'DESCRIBE':
+                case 'DESC':
+                    $introducesTable = $wordCount === 1;
+                    break;
+                case 'TO':
+                    $introducesTable = $firstWord === 'RENAME';
+                    break;
+                case 'RENAME':
+                    $introducesTable = $firstWord === 'ALTER';
+                    break;
+                case 'ON':
+                    $introducesTable = $indexOrTrigger;
+                    break;
+                case 'SELECT':
+                case 'DELETE':
+                    $selectAt[$depth] = true;
+                    break;
+                case 'INDEX':
+                case 'TRIGGER':
+                    if ($wordCount <= 4 && in_array($firstWord, ['CREATE', 'DROP'], true)) {
+                        $indexOrTrigger = true;
+                    }
+                    break;
+            }
+            if ($introducesTable) {
+                $expect = true;
+                $list = null;
+            }
+        }
+
+        if (($isTable || $nextIsDot) && $hasPrefix($name)) {
+            $new = $to . substr($name, strlen($from));
             $tables[$new] = true;
             return $new;
+        }
+        if ($hasPrefix($name)) {
+            $untouched[$name] = true;
         }
         return $name;
     };
@@ -103,6 +224,7 @@ function sql_process(string $sql, string $from = '', string $to = ''): array
             }
             $j = min($j, $len);
             $emit(substr($sql, $i, $j - $i), true);
+            $endTableContext();
             $i = $j;
             continue;
         }
@@ -123,7 +245,8 @@ function sql_process(string $sql, string $from = '', string $to = ''): array
                 $name .= $sql[$j];
                 $j++;
             }
-            $emit(sql_quote_ident($rename($name)), true);
+            $nextIsDot = ($sql[$j + 1] ?? '') === '.';
+            $emit(sql_quote_ident($identifier($name, true, $nextIsDot)), true);
             $i = $j + 1;
             continue;
         }
@@ -134,7 +257,8 @@ function sql_process(string $sql, string $from = '', string $to = ''): array
             while ($j < $len && sql_is_word_char($sql[$j])) {
                 $j++;
             }
-            $emit($rename(substr($sql, $i, $j - $i)), true);
+            $nextIsDot = ($sql[$j] ?? '') === '.';
+            $emit($identifier(substr($sql, $i, $j - $i), false, $nextIsDot), true);
             $i = $j;
             continue;
         }
@@ -145,14 +269,41 @@ function sql_process(string $sql, string $from = '', string $to = ''): array
             continue;
         }
 
-        $emit($c, !ctype_space($c));
+        if (ctype_space($c)) {
+            $emit($c, false);
+        } elseif ($c === '.') {
+            $emit($c, true); // bevarer tilstanden (db.tabel)
+        } elseif ($c === ',') {
+            if ($list !== null) {
+                $expect = true; // næste element i en tabelliste
+                $list = null;
+            } else {
+                $expect = false;
+            }
+            $emit($c, true);
+        } elseif ($c === '(') {
+            $depth++;
+            unset($selectAt[$depth]);
+            $endTableContext();
+            $emit($c, true);
+        } elseif ($c === ')') {
+            unset($selectAt[$depth]);
+            $depth = max(0, $depth - 1);
+            $endTableContext();
+            $emit($c, true);
+        } else {
+            $endTableContext();
+            $emit($c, true);
+        }
         $i++;
     }
     $flush();
 
     $tableList = array_keys($tables);
     natcasesort($tableList);
-    return ['statements' => $statements, 'tables' => array_values($tableList)];
+    $untouchedList = array_keys($untouched);
+    natcasesort($untouchedList);
+    return ['statements' => $statements, 'tables' => array_values($tableList), 'untouched' => array_values($untouchedList)];
 }
 
 /** Alle almindelige tabeller i den aktuelle database. */
