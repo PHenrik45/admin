@@ -5,6 +5,7 @@ require_once __DIR__ . '/deploy_lib.php';
 require_once __DIR__ . '/project_lib.php';
 require_once __DIR__ . '/github_lib.php';
 require_once __DIR__ . '/sql_lib.php';
+require_once __DIR__ . '/config_lib.php';
 
 function h(string $value): string
 {
@@ -173,6 +174,91 @@ if ($isAuthorized) {
     }
 }
 
+/*
+ * Tabeller i projektets config.php (Web = test, Prod = produktion).
+ * Sikkerhedskopier af ændrede config-filer gemmes som .php i admin/config-backup.
+ */
+$configBackupDir = __DIR__ . DIRECTORY_SEPARATOR . 'config-backup';
+
+/** Stier til projektets config.php i test og prod (null hvis projektmappen mangler). */
+$projectConfigFiles = static function (string $project) use ($webRoot, $prodRoot): array {
+    $web = deploy_project_dir($webRoot, $project);
+    $prod = deploy_project_dir($prodRoot, $project);
+    return [
+        'test' => $web === null ? null : $web . DIRECTORY_SEPARATOR . 'config.php',
+        'prod' => $prod === null ? null : $prod . DIRECTORY_SEPARATOR . 'config.php',
+    ];
+};
+
+/** Navnet på testkopien af en produktionstabel. */
+$testCopyName = static function (array $row, string $prodTable): string {
+    $rest = $row['PrefixProd'] !== '' && str_starts_with($prodTable, $row['PrefixProd'])
+        ? substr($prodTable, strlen($row['PrefixProd']))
+        : $prodTable;
+    return $row['PrefixTest'] . $rest;
+};
+
+/**
+ * Plan for at tilføje en tabel til prod (og test) i projektets config.php.
+ * $mode: 'same' = test peger på samme tabel, 'copy' = test peger på en testkopi.
+ */
+$buildConfigTablePlan = static function (array $row, string $synonym, string $table, string $mode, array $dbTables) use ($projectConfigFiles, $testCopyName): array {
+    $plan = ['error' => '', 'synonym' => $synonym, 'table' => $table, 'mode' => $mode,
+             'testTable' => '', 'copyExists' => false, 'sql' => [], 'files' => []];
+    if (!cfg_valid_name($synonym)) {
+        $plan['error'] = 'Ugyldigt synonym. Brug bogstaver, tal og _ (må ikke starte med et tal).';
+        return $plan;
+    }
+    if (!in_array($table, $dbTables, true)) {
+        $plan['error'] = "Tabellen {$table} findes ikke i databasen.";
+        return $plan;
+    }
+    $files = $projectConfigFiles($row['Projektnavn']);
+    foreach (['prod' => 'Prod', 'test' => 'Web'] as $env => $label) {
+        if ($files[$env] === null || !is_file($files[$env])) {
+            $plan['error'] = "Projektet har ingen config.php i {$label}.";
+            return $plan;
+        }
+        $current = cfg_read_tables($files[$env]);
+        if ($current['error'] !== '') {
+            $plan['error'] = "{$label}/config.php: " . $current['error'];
+            return $plan;
+        }
+        if (array_key_exists($synonym, $current['entries'])) {
+            $plan['error'] = "Synonymet {$synonym} findes allerede i {$label}/config.php.";
+            return $plan;
+        }
+    }
+    if ($mode === 'copy') {
+        if ($row['PrefixTest'] === '') {
+            $plan['error'] = 'Projektet har intet testprefix, så der kan ikke laves en testkopi.';
+            return $plan;
+        }
+        $plan['testTable'] = $testCopyName($row, $table);
+        if (!cfg_valid_name($plan['testTable']) || $plan['testTable'] === $table) {
+            $plan['error'] = "Testkopiens navn {$plan['testTable']} er ugyldigt.";
+            return $plan;
+        }
+        $plan['copyExists'] = in_array($plan['testTable'], $dbTables, true);
+        if (!$plan['copyExists']) {
+            $t = sql_quote_ident($plan['testTable']);
+            $p = sql_quote_ident($table);
+            $plan['sql'] = ["CREATE TABLE {$t} LIKE {$p}", "INSERT INTO {$t} SELECT * FROM {$p}"];
+        }
+    } else {
+        $plan['mode'] = 'same';
+        $plan['testTable'] = $table;
+    }
+    $plan['files'] = [
+        'prod' => ['path' => $files['prod'], 'label' => "Prod/{$row['Projektnavn']}/config.php", 'line' => "'{$synonym}' => '{$table}',"],
+        'test' => ['path' => $files['test'], 'label' => "Web/{$row['Projektnavn']}/config.php", 'line' => "'{$synonym}' => '{$plan['testTable']}',"],
+    ];
+    $plan['fingerprint'] = hash('sha256', json_encode([$synonym, $table, $plan['mode'], $plan['testTable'], $plan['sql']]));
+    return $plan;
+};
+$cfgPlan = null;
+$cfgInput = ['synonym' => '', 'table' => '', 'mode' => 'same'];
+
 /* Tilstand for SQL-værktøjerne (udfyldes ved "Vis SQL til produktion"). */
 $dbRowId = isset($_GET['db']) ? (int)$_GET['db'] : 0;
 $sqlInput = '';
@@ -291,6 +377,49 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                     redirect_with_flash($selfUrl, 'error', "{$result['done']} af {$total} sætninger blev udført.\n{$result['error']}\nDe udførte sætninger er ikke rullet tilbage.", ['db' => $id], 'database');
                 }
                 redirect_with_flash($selfUrl, 'ok', "Alle {$total} sætninger er udført på databasen for {$row['Projektnavn']}.", ['db' => $id], 'database');
+
+            case 'deploy_cfgtable_preview':
+            case 'deploy_cfgtable_apply':
+                if ($row === null) {
+                    redirect_with_flash($selfUrl, 'error', 'Linjen findes ikke.');
+                }
+                $dbRowId = $id;
+                $cfgInput = [
+                    'synonym' => is_string($_POST['cfg_synonym'] ?? null) ? trim($_POST['cfg_synonym']) : '',
+                    'table'   => is_string($_POST['cfg_table'] ?? null) ? $_POST['cfg_table'] : '',
+                    'mode'    => ($_POST['cfg_mode'] ?? '') === 'copy' ? 'copy' : 'same',
+                ];
+                $cfgPlan = $buildConfigTablePlan($row, $cfgInput['synonym'], $cfgInput['table'], $cfgInput['mode'], sql_base_tables($pdo));
+                if ($action === 'deploy_cfgtable_preview') {
+                    break; // Vis planen på siden – intet ændres.
+                }
+                if ($cfgPlan['error'] !== '') {
+                    redirect_with_flash($selfUrl, 'error', $cfgPlan['error'] . "\nIntet er ændret.", ['db' => $id], 'config-tabeller');
+                }
+                if (!hash_equals($cfgPlan['fingerprint'], (string)($_POST['fingerprint'] ?? ''))) {
+                    redirect_with_flash($selfUrl, 'error', 'Tabellerne eller filerne er ændret siden visningen. Intet er ændret. Vis ændringerne igen.', ['db' => $id], 'config-tabeller');
+                }
+
+                $done = [];
+                if ($cfgPlan['sql']) {
+                    $result = sql_execute($pdo, $cfgPlan['sql']);
+                    if ($result['error'] !== null) {
+                        redirect_with_flash($selfUrl, 'error', "Testkopien kunne ikke laves. Config-filerne er ikke ændret.\n{$result['error']}", ['db' => $id], 'config-tabeller');
+                    }
+                    $done[] = "Testkopien {$cfgPlan['testTable']} er oprettet med data fra {$cfgPlan['table']}.";
+                }
+                foreach (['prod', 'test'] as $env) {
+                    $file = $cfgPlan['files'][$env];
+                    try {
+                        cfg_add_table_to_file($file['path'], $cfgPlan['synonym'], $env === 'prod' ? $cfgPlan['table'] : $cfgPlan['testTable'],
+                            $configBackupDir, $row['Projektnavn'] . '-' . $env);
+                        $done[] = "{$file['label']}: {$file['line']}";
+                    } catch (Throwable $e) {
+                        redirect_with_flash($selfUrl, 'error', implode("\n", $done) . ($done ? "\n" : '')
+                            . "{$file['label']} kunne ikke ændres: " . $e->getMessage(), ['db' => $id], 'config-tabeller');
+                    }
+                }
+                redirect_with_flash($selfUrl, 'ok', "Tabellen er tilføjet som {$cfgPlan['synonym']}.\n" . implode("\n", $done), ['db' => $id], 'config-tabeller');
 
             case 'deploy_copy_prod_test':
                 if ($row === null) {
@@ -611,6 +740,30 @@ if ($dbRow !== null && !$prefixColumnsMissing) {
 }
 $dbTableSet = array_flip($dbTables);
 
+/* Tabeller i projektets config.php for test og prod. */
+$cfgView = null;
+if ($dbRow !== null && !$prefixColumnsMissing && $dbToolError === '') {
+    $files = $projectConfigFiles($dbRow['Projektnavn']);
+    $cfgView = [
+        'test' => $files['test'] === null ? ['exists' => false, 'found' => false, 'entries' => [], 'error' => ''] : cfg_read_tables($files['test']),
+        'prod' => $files['prod'] === null ? ['exists' => false, 'found' => false, 'entries' => [], 'error' => ''] : cfg_read_tables($files['prod']),
+    ];
+    $synonyms = array_unique(array_merge(array_keys($cfgView['prod']['entries']), array_keys($cfgView['test']['entries'])));
+    natcasesort($synonyms);
+    $cfgView['synonyms'] = array_values($synonyms);
+
+    // Tabeller der kan tilføjes: produktionstabeller der ikke allerede bruges i Prod/config.php.
+    $used = array_flip(array_filter($cfgView['prod']['entries'], 'is_string'));
+    $prodPrefix = $dbRow['PrefixProd'];
+    $testPrefix = $dbRow['PrefixTest'];
+    $testInsideProd = $testPrefix !== '' && strlen($testPrefix) > strlen($prodPrefix) && str_starts_with($testPrefix, $prodPrefix);
+    $cfgView['candidates'] = array_values(array_filter($dbTables, static fn(string $t): bool =>
+        !isset($used[$t])
+        && ($prodPrefix === '' || str_starts_with($t, $prodPrefix))
+        && !($testPrefix !== '' && ($testInsideProd || $prodPrefix === '') && str_starts_with($t, $testPrefix))
+    ));
+}
+
 /* Sletning der venter på kode fra mail. */
 $deletePending = $_SESSION['delete_pending'] ?? null;
 if (is_array($deletePending) && time() > (int)$deletePending['expires']) {
@@ -865,6 +1018,9 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         td.prefixes code { font-size:12px; }
         .prefix-form { display:grid; grid-template-columns:repeat(3,minmax(150px,1fr)) auto; gap:10px; align-items:end; margin-top:8px; }
         .prefix-form label { display:block; font-size:13px; font-weight:600; margin-bottom:4px; }
+        .cfg-form { display:grid; grid-template-columns:minmax(180px,1fr) minmax(160px,1fr) auto auto; gap:10px 16px; align-items:end; }
+        .cfg-form > div > label:first-child { display:block; font-size:13px; font-weight:600; margin-bottom:4px; }
+        .cfg-form select, .cfg-form input[type="text"] { max-width:none; }
         .prefix-form input[type="text"] { max-width:none; }
         textarea.sql-input { min-height:220px; background:#fff; color:var(--text); }
         .sql-preview { margin-top:14px; padding:14px; border:2px solid #f3c4bf; border-radius:10px; background:#fffafa; }
@@ -881,7 +1037,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         .tree .folder { font-weight:600; }
         details summary { cursor:pointer; }
         details ul { margin:6px 0 0; padding-left:18px; max-height:200px; overflow:auto; font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; }
-        @media (max-width:700px) { body { padding:14px; } .card { padding:15px; } h1 { font-size:23px; } .add-form, .prefix-form { grid-template-columns:1fr; } }
+        @media (max-width:700px) { body { padding:14px; } .card { padding:15px; } h1 { font-size:23px; } .add-form, .prefix-form, .cfg-form { grid-template-columns:1fr; } }
     </style>
 </head>
 <body>
@@ -1151,6 +1307,124 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                 </div>
                 <div><button type="submit">Gem prefixer</button></div>
             </form>
+
+            <h3 id="config-tabeller" style="margin-top:26px">Tabeller i config.php</h3>
+            <?php if ($cfgView === null): ?>
+                <p class="muted">Tabellerne kan ikke vises lige nu.</p>
+            <?php else: ?>
+                <?php foreach (['test' => 'Web', 'prod' => 'Prod'] as $env => $label): ?>
+                    <?php if (!$cfgView[$env]['exists']): ?>
+                        <p class="muted"><?= h($label) ?>/<?= h($dbRow['Projektnavn']) ?>/config.php findes ikke.</p>
+                    <?php elseif ($cfgView[$env]['error'] !== ''): ?>
+                        <div class="error"><?= h($label) ?>/config.php: <?= h($cfgView[$env]['error']) ?></div>
+                    <?php elseif (!$cfgView[$env]['found']): ?>
+                        <p class="muted"><?= h($label) ?>/config.php har ingen 'tables'-blok endnu. Den oprettes, når du tilføjer en tabel.</p>
+                    <?php endif; ?>
+                <?php endforeach; ?>
+
+                <?php if ($cfgView['synonyms']): ?>
+                    <table class="list">
+                        <thead><tr><th>Synonym</th><th>Test – Web/<?= h($dbRow['Projektnavn']) ?>/config.php</th><th>Prod – Prod/<?= h($dbRow['Projektnavn']) ?>/config.php</th></tr></thead>
+                        <tbody>
+                        <?php foreach ($cfgView['synonyms'] as $syn): ?>
+                            <?php
+                            $hasTest = array_key_exists($syn, $cfgView['test']['entries']);
+                            $hasProd = array_key_exists($syn, $cfgView['prod']['entries']);
+                            $testVal = $cfgView['test']['entries'][$syn] ?? null;
+                            $prodVal = $cfgView['prod']['entries'][$syn] ?? null;
+                            ?>
+                            <tr>
+                                <td><strong><?= h($syn) ?></strong></td>
+                                <?php foreach ([[$hasTest, $testVal, true], [$hasProd, $prodVal, false]] as [$has, $val, $isTest]): ?>
+                                    <td class="paths">
+                                        <?php if (!$has): ?>
+                                            <span class="badge err">mangler</span>
+                                        <?php elseif ($val === null): ?>
+                                            <span class="muted">(ikke en simpel tekst)</span>
+                                        <?php else: ?>
+                                            <?= h($val) ?>
+                                            <?php if (!isset($dbTableSet[$val])): ?><span class="badge err">findes ikke i databasen</span><?php endif; ?>
+                                            <?php if ($isTest && $hasProd && $prodVal !== null): ?>
+                                                <span class="badge <?= $val === $prodVal ? 'warn' : 'ok' ?>"><?= $val === $prodVal ? 'samme tabel som prod' : 'testkopi' ?></span>
+                                            <?php endif; ?>
+                                        <?php endif; ?>
+                                    </td>
+                                <?php endforeach; ?>
+                            </tr>
+                        <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                <?php else: ?>
+                    <p class="muted">Der er ingen tabeller i projektets config-filer endnu.</p>
+                <?php endif; ?>
+
+                <?php if ($cfgView['test']['exists'] && $cfgView['prod']['exists']): ?>
+                    <p style="margin:18px 0 4px"><strong>Tilføj tabel til prod</strong></p>
+                    <?php if (!$cfgView['candidates'] && $cfgPlan === null): ?>
+                        <p class="muted">Der er ingen <?= $dbRow['PrefixProd'] !== '' ? 'tabeller med prefixet ' . h($dbRow['PrefixProd']) : 'tabeller' ?>, som ikke allerede står i Prod/config.php.</p>
+                    <?php else: ?>
+                        <form method="post" class="cfg-form">
+                            <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                            <input type="hidden" name="action" value="deploy_cfgtable_preview">
+                            <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
+                            <div>
+                                <label for="cfg_table">Produktionstabel</label>
+                                <select id="cfg_table" name="cfg_table" required data-prod-prefix="<?= h($dbRow['PrefixProd']) ?>">
+                                    <?php foreach ($cfgView['candidates'] as $t): ?>
+                                        <option value="<?= h($t) ?>" <?= $cfgInput['table'] === $t ? 'selected' : '' ?>><?= h($t) ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+                            <div>
+                                <label for="cfg_synonym">Synonym (bruges i koden)</label>
+                                <input type="text" id="cfg_synonym" name="cfg_synonym" required maxlength="64" pattern="[A-Za-z_][A-Za-z0-9_]*" value="<?= h($cfgInput['synonym']) ?>">
+                            </div>
+                            <div>
+                                <label>Test skal pege på</label>
+                                <label class="env-choice"><input type="radio" name="cfg_mode" value="same" <?= $cfgInput['mode'] !== 'copy' ? 'checked' : '' ?>> Samme tabel</label>
+                                <label class="env-choice"><input type="radio" name="cfg_mode" value="copy" <?= $cfgInput['mode'] === 'copy' ? 'checked' : '' ?> <?= $dbRow['PrefixTest'] === '' ? 'disabled' : '' ?>>
+                                    En testkopi<?= $dbRow['PrefixTest'] !== '' ? ' (' . h($dbRow['PrefixTest']) . '…)' : ' (kræver testprefix)' ?></label>
+                            </div>
+                            <div><button type="submit" class="secondary">Vis ændringer</button></div>
+                        </form>
+                    <?php endif; ?>
+
+                    <?php if ($cfgPlan !== null): ?>
+                        <div class="sql-preview">
+                            <?php if ($cfgPlan['error'] !== ''): ?>
+                                <div class="error" style="margin:0"><?= h($cfgPlan['error']) ?></div>
+                            <?php else: ?>
+                                <p><strong>Disse ændringer udføres:</strong></p>
+                                <?php if ($cfgPlan['sql']): ?>
+                                    <p class="muted">1. Testkopien <code><?= h($cfgPlan['testTable']) ?></code> oprettes med data fra <code><?= h($cfgPlan['table']) ?></code>:</p>
+                                    <ol class="sql-list">
+                                        <?php foreach ($cfgPlan['sql'] as $statement): ?>
+                                            <li><pre><?= h($statement) ?>;</pre></li>
+                                        <?php endforeach; ?>
+                                    </ol>
+                                <?php elseif ($cfgPlan['mode'] === 'copy'): ?>
+                                    <p class="muted">Testkopien <code><?= h($cfgPlan['testTable']) ?></code> findes allerede og bruges uændret. Der udføres ingen SQL.</p>
+                                <?php endif; ?>
+                                <?php foreach ($cfgPlan['files'] as $file): ?>
+                                    <p class="muted" style="margin:10px 0 4px"><?= h($file['label']) ?> får i <code>'tables'</code> linjen:</p>
+                                    <ol class="sql-list" style="list-style:none; padding-left:0"><li><pre><?= h($file['line']) ?></pre></li></ol>
+                                <?php endforeach; ?>
+                                <p class="muted">Der gemmes en sikkerhedskopi af begge config-filer i admin/config-backup.</p>
+                                <form method="post" onsubmit="return confirm(<?= h(json_encode("Tilføj {$cfgPlan['synonym']} til config.php i Prod og Web" . ($cfgPlan['sql'] ? " og opret testkopien {$cfgPlan['testTable']}" : '') . '?', JSON_UNESCAPED_UNICODE)) ?>);">
+                                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                    <input type="hidden" name="action" value="deploy_cfgtable_apply">
+                                    <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
+                                    <input type="hidden" name="cfg_table" value="<?= h($cfgPlan['table']) ?>">
+                                    <input type="hidden" name="cfg_synonym" value="<?= h($cfgPlan['synonym']) ?>">
+                                    <input type="hidden" name="cfg_mode" value="<?= h($cfgPlan['mode']) ?>">
+                                    <input type="hidden" name="fingerprint" value="<?= h($cfgPlan['fingerprint']) ?>">
+                                    <div class="actions"><button type="submit" class="danger">Udfør ændringerne</button></div>
+                                </form>
+                            <?php endif; ?>
+                        </div>
+                    <?php endif; ?>
+                <?php endif; ?>
+            <?php endif; ?>
 
             <h3 style="margin-top:26px">SQL fra Claude → produktion</h3>
             <?php if ($dbRow['PrefixClaude'] === '' || $dbRow['PrefixProd'] === ''): ?>
@@ -1453,6 +1727,23 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         filterProject.addEventListener('change', () => applyTableFilter(true));
         document.querySelectorAll('input[name="filter_miljo"]').forEach(r => r.addEventListener('change', () => applyTableFilter(true)));
         applyTableFilter(false);
+    }
+
+    /* Foreslå synonym ud fra produktionstabellen (uden prefix), indtil brugeren selv skriver. */
+    const cfgTable = document.getElementById('cfg_table');
+    const cfgSynonym = document.getElementById('cfg_synonym');
+    if (cfgTable && cfgSynonym) {
+        const suggest = () => {
+            const prefix = cfgTable.dataset.prodPrefix || '';
+            const t = cfgTable.value || '';
+            return prefix && t.startsWith(prefix) ? t.slice(prefix.length) : t;
+        };
+        let lastSuggestion = suggest();
+        if (cfgSynonym.value === '') cfgSynonym.value = lastSuggestion;
+        cfgTable.addEventListener('change', () => {
+            if (cfgSynonym.value === '' || cfgSynonym.value === lastSuggestion) cfgSynonym.value = suggest();
+            lastSuggestion = suggest();
+        });
     }
 
     /* Åbn den sektion, som et #anker i adressen peger på. */
