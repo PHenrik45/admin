@@ -202,8 +202,10 @@ $testCopyName = static function (array $row, string $prodTable): string {
  * Plan for at tilføje en tabel til prod (og test) i projektets config.php.
  * $mode: 'same' = test peger på samme tabel, 'copy' = test peger på en testkopi.
  */
-$buildConfigTablePlan = static function (array $row, string $synonym, string $table, string $mode, array $dbTables) use ($projectConfigFiles, $testCopyName): array {
-    $plan = ['error' => '', 'synonym' => $synonym, 'table' => $table, 'mode' => $mode,
+$buildConfigTablePlan = static function (array $row, string $synonym, string $table, string $mode, array $dbTables, string $scope = 'both') use ($projectConfigFiles, $testCopyName): array {
+    // $scope: 'both' = ny tabel i prod og test, 'test' = synonym der står i prod, men mangler i test.
+    $scope = $scope === 'test' ? 'test' : 'both';
+    $plan = ['error' => '', 'synonym' => $synonym, 'table' => $table, 'mode' => $mode, 'scope' => $scope,
              'testTable' => '', 'copyExists' => false, 'sql' => [], 'files' => []];
     if (!cfg_valid_name($synonym)) {
         $plan['error'] = 'Ugyldigt synonym. Brug bogstaver, tal og _ (må ikke starte med et tal).';
@@ -223,6 +225,13 @@ $buildConfigTablePlan = static function (array $row, string $synonym, string $ta
         if ($current['error'] !== '') {
             $plan['error'] = "{$label}/config.php: " . $current['error'];
             return $plan;
+        }
+        if ($scope === 'test' && $env === 'prod') {
+            if (($current['entries'][$synonym] ?? null) !== $table) {
+                $plan['error'] = "Synonymet {$synonym} peger ikke længere på {$table} i Prod/config.php.";
+                return $plan;
+            }
+            continue;
         }
         if (array_key_exists($synonym, $current['entries'])) {
             $plan['error'] = "Synonymet {$synonym} findes allerede i {$label}/config.php.";
@@ -253,7 +262,10 @@ $buildConfigTablePlan = static function (array $row, string $synonym, string $ta
         'prod' => ['path' => $files['prod'], 'label' => "Prod/{$row['Projektnavn']}/config.php", 'line' => "'{$synonym}' => '{$table}',"],
         'test' => ['path' => $files['test'], 'label' => "Web/{$row['Projektnavn']}/config.php", 'line' => "'{$synonym}' => '{$plan['testTable']}',"],
     ];
-    $plan['fingerprint'] = hash('sha256', json_encode([$synonym, $table, $plan['mode'], $plan['testTable'], $plan['sql']]));
+    if ($scope === 'test') {
+        unset($plan['files']['prod']);
+    }
+    $plan['fingerprint'] = hash('sha256', json_encode([$scope, $synonym, $table, $plan['mode'], $plan['testTable'], $plan['sql']]));
     return $plan;
 };
 $cfgPlan = null;
@@ -389,7 +401,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                     'table'   => is_string($_POST['cfg_table'] ?? null) ? $_POST['cfg_table'] : '',
                     'mode'    => ($_POST['cfg_mode'] ?? '') === 'copy' ? 'copy' : 'same',
                 ];
-                $cfgPlan = $buildConfigTablePlan($row, $cfgInput['synonym'], $cfgInput['table'], $cfgInput['mode'], sql_base_tables($pdo));
+                $cfgScope = ($_POST['cfg_scope'] ?? '') === 'test' ? 'test' : 'both';
+                $cfgPlan = $buildConfigTablePlan($row, $cfgInput['synonym'], $cfgInput['table'], $cfgInput['mode'], sql_base_tables($pdo), $cfgScope);
+                if ($cfgScope === 'test') {
+                    $cfgInput = ['synonym' => '', 'table' => '', 'mode' => 'same']; // formularen "Tilføj tabel til prod" røres ikke
+                }
                 if ($action === 'deploy_cfgtable_preview') {
                     break; // Vis planen på siden – intet ændres.
                 }
@@ -408,7 +424,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                     }
                     $done[] = "Testkopien {$cfgPlan['testTable']} er oprettet med data fra {$cfgPlan['table']}.";
                 }
-                foreach (['prod', 'test'] as $env) {
+                foreach (array_keys($cfgPlan['files']) as $env) {
                     $file = $cfgPlan['files'][$env];
                     try {
                         cfg_add_table_to_file($file['path'], $cfgPlan['synonym'], $env === 'prod' ? $cfgPlan['table'] : $cfgPlan['testTable'],
@@ -1021,6 +1037,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         .cfg-form { display:grid; grid-template-columns:minmax(180px,1fr) minmax(160px,1fr) auto auto; gap:10px 16px; align-items:end; }
         .cfg-form > div > label:first-child { display:block; font-size:13px; font-weight:600; margin-bottom:4px; }
         .cfg-form select, .cfg-form input[type="text"] { max-width:none; }
+        form.fix-test { display:flex; flex-wrap:wrap; align-items:center; gap:4px 12px; margin:6px 0 0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
         .prefix-form input[type="text"] { max-width:none; }
         textarea.sql-input { min-height:220px; background:#fff; color:var(--text); }
         .sql-preview { margin-top:14px; padding:14px; border:2px solid #f3c4bf; border-radius:10px; background:#fffafa; }
@@ -1339,6 +1356,19 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                                     <td class="paths">
                                         <?php if (!$has): ?>
                                             <span class="badge err">mangler</span>
+                                            <?php if ($isTest && is_string($prodVal) && isset($dbTableSet[$prodVal]) && $cfgView['test']['exists']): ?>
+                                                <form method="post" class="fix-test">
+                                                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                                    <input type="hidden" name="action" value="deploy_cfgtable_preview">
+                                                    <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
+                                                    <input type="hidden" name="cfg_scope" value="test">
+                                                    <input type="hidden" name="cfg_synonym" value="<?= h($syn) ?>">
+                                                    <input type="hidden" name="cfg_table" value="<?= h($prodVal) ?>">
+                                                    <label class="env-choice"><input type="radio" name="cfg_mode" value="same" checked> Samme tabel</label>
+                                                    <label class="env-choice"><input type="radio" name="cfg_mode" value="copy" <?= $dbRow['PrefixTest'] === '' ? 'disabled' : '' ?>> Testkopi</label>
+                                                    <button type="submit" class="secondary small">Tilføj til test</button>
+                                                </form>
+                                            <?php endif; ?>
                                         <?php elseif ($val === null): ?>
                                             <span class="muted">(ikke en simpel tekst)</span>
                                         <?php else: ?>
@@ -1394,7 +1424,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                             <?php if ($cfgPlan['error'] !== ''): ?>
                                 <div class="error" style="margin:0"><?= h($cfgPlan['error']) ?></div>
                             <?php else: ?>
-                                <p><strong>Disse ændringer udføres:</strong></p>
+                                <p><strong>Disse ændringer udføres<?= $cfgPlan['scope'] === 'test' ? ' (synonymet ' . h($cfgPlan['synonym']) . ' tilføjes kun i test)' : '' ?>:</strong></p>
                                 <?php if ($cfgPlan['sql']): ?>
                                     <p class="muted">1. Testkopien <code><?= h($cfgPlan['testTable']) ?></code> oprettes med data fra <code><?= h($cfgPlan['table']) ?></code>:</p>
                                     <ol class="sql-list">
@@ -1409,14 +1439,15 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                                     <p class="muted" style="margin:10px 0 4px"><?= h($file['label']) ?> får i <code>'tables'</code> linjen:</p>
                                     <ol class="sql-list" style="list-style:none; padding-left:0"><li><pre><?= h($file['line']) ?></pre></li></ol>
                                 <?php endforeach; ?>
-                                <p class="muted">Der gemmes en sikkerhedskopi af begge config-filer i admin/config-backup.</p>
-                                <form method="post" onsubmit="return confirm(<?= h(json_encode("Tilføj {$cfgPlan['synonym']} til config.php i Prod og Web" . ($cfgPlan['sql'] ? " og opret testkopien {$cfgPlan['testTable']}" : '') . '?', JSON_UNESCAPED_UNICODE)) ?>);">
+                                <p class="muted">Der gemmes en sikkerhedskopi af <?= count($cfgPlan['files']) === 1 ? 'config-filen' : 'begge config-filer' ?> i admin/config-backup.</p>
+                                <form method="post" onsubmit="return confirm(<?= h(json_encode("Tilføj {$cfgPlan['synonym']} til config.php i " . ($cfgPlan['scope'] === 'test' ? 'Web (test)' : 'Prod og Web') . ($cfgPlan['sql'] ? " og opret testkopien {$cfgPlan['testTable']}" : '') . '?', JSON_UNESCAPED_UNICODE)) ?>);">
                                     <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
                                     <input type="hidden" name="action" value="deploy_cfgtable_apply">
                                     <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
                                     <input type="hidden" name="cfg_table" value="<?= h($cfgPlan['table']) ?>">
                                     <input type="hidden" name="cfg_synonym" value="<?= h($cfgPlan['synonym']) ?>">
                                     <input type="hidden" name="cfg_mode" value="<?= h($cfgPlan['mode']) ?>">
+                                    <input type="hidden" name="cfg_scope" value="<?= h($cfgPlan['scope']) ?>">
                                     <input type="hidden" name="fingerprint" value="<?= h($cfgPlan['fingerprint']) ?>">
                                     <div class="actions"><button type="submit" class="danger">Udfør ændringerne</button></div>
                                 </form>
