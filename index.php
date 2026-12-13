@@ -365,10 +365,21 @@ $readProjectConfigs = static function (string $name) use ($projectConfigFiles, $
 };
 
 /** Om en tabeldefinition i test følger prefix-reglen (testkopien af prods tabel). */
-$isTableRule = static function (array $path, ?array $testLeaf, ?array $prodLeaf, ?array $row) use ($testCopyName): bool {
-    return $row !== null && $row['PrefixTest'] !== '' && count($path) === 2 && $path[0] === 'tables'
-        && $testLeaf !== null && $prodLeaf !== null && is_string($testLeaf['value']) && is_string($prodLeaf['value'])
-        && $testLeaf['value'] === $testCopyName($row, $prodLeaf['value']) && $testLeaf['value'] !== $prodLeaf['value'];
+/**
+ * Om testværdien er prodværdien med testprefixet i stedet for prodprefixet (fx hnp_log / hnp_test_log).
+ * For tabeller gælder testkopi-navnet (også når prod-tabellen ikke har prefix).
+ */
+$isPrefixRule = static function (array $path, ?array $testLeaf, ?array $prodLeaf, ?array $row) use ($testCopyName): bool {
+    if ($row === null || $row['PrefixTest'] === '' || $testLeaf === null || $prodLeaf === null
+        || !is_string($testLeaf['value']) || !is_string($prodLeaf['value']) || $testLeaf['value'] === $prodLeaf['value']) {
+        return false;
+    }
+    [$test, $prod] = [$testLeaf['value'], $prodLeaf['value']];
+    if (count($path) === 2 && $path[0] === 'tables') {
+        return $test === $testCopyName($row, $prod);
+    }
+    return $row['PrefixProd'] !== '' && str_starts_with($prod, $row['PrefixProd'])
+        && $test === $row['PrefixTest'] . substr($prod, strlen($row['PrefixProd']));
 };
 
 /**
@@ -1114,9 +1125,9 @@ if ($projectName !== '') {
         } elseif (cfg_leaf_equal($testLeaf, $prodLeaf)) {
             $status = 'ens';
             $note = $path[0] === 'tables' && count($path) === 2 ? 'samme tabel' : '';
-        } elseif ($isTableRule($path, $testLeaf, $prodLeaf, $projectRow)) {
+        } elseif ($isPrefixRule($path, $testLeaf, $prodLeaf, $projectRow)) {
             $status = 'regel';
-            $note = 'testkopi';
+            $note = $path[0] === 'tables' && count($path) === 2 ? 'testkopi' : 'prefix';
         } else {
             $status = 'forskel';
         }
@@ -1925,7 +1936,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                             <?= $cc['diffCount'] > 0
                                 ? '<span class="badge warn">' . $cc['diffCount'] . ' ' . ($cc['diffCount'] === 1 ? 'forskel' : 'forskelle') . '</span>'
                                 : '<span class="badge ok">Test og prod stemmer overens</span>' ?>
-                            <span class="muted">Tabeller der følger prefix-reglen (testkopi) tæller ikke som forskelle.</span>
+                            <span class="muted">Værdier der kun afviger ved prefixet (fx <?= $projectRow !== null && $projectRow['PrefixTest'] !== '' ? h($projectRow['PrefixTest']) . ' / ' . h($projectRow['PrefixProd']) : 'testkopier af tabeller' ?>) tæller ikke som forskelle.</span>
                         <?php endif; ?>
                     </span>
                     <label class="env-choice"><input type="checkbox" id="onlyDiff"> Vis kun forskelle</label>
@@ -2007,7 +2018,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                                                 <span class="badge err">findes ikke i databasen</span>
                                             <?php endif; ?>
                                             <?php if ($env === 'test' && $r['note'] !== ''): ?>
-                                                <span class="badge <?= $r['note'] === 'testkopi' ? 'ok' : 'warn' ?>"><?= h($r['note'] === 'testkopi' ? 'testkopi' : 'samme tabel som prod') ?></span>
+                                                <span class="badge <?= $r['note'] === 'samme tabel' ? 'warn' : 'ok' ?>"><?= h(['testkopi' => 'testkopi', 'prefix' => 'prefix-regel', 'samme tabel' => 'samme tabel som prod'][$r['note']] ?? $r['note']) ?></span>
                                             <?php endif; ?>
                                             <?php [$formType, $formValue] = cfg_leaf_form_value($leaf); if ($r['secret']) { $formType = 'tekst'; $formValue = ''; } ?>
                                             <div class="cell-actions">
