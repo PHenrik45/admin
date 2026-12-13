@@ -379,7 +379,7 @@ $buildConfigEdit = static function (string $name, array $in) use ($readProjectCo
     $str = static fn(string $k): string => is_string($in[$k] ?? null) ? $in[$k] : '';
     $op = $str('op');
     $edit = ['error' => '', 'title' => '', 'notes' => [], 'files' => [], 'fingerprint' => '',
-             'params' => ['op' => $op], 'secret' => false];
+             'params' => ['op' => $op], 'secret' => false, 'prefixChoice' => null];
     $configs = $readProjectConfigs($name);
     $row = $rowByName($name);
     $targets = []; // env => ['set', path, src] | ['delete', path]
@@ -425,22 +425,33 @@ $buildConfigEdit = static function (string $name, array $in) use ($readProjectCo
                     throw new ConfigEditException(cfg_path_label($path) . " findes ikke i {$source['label']}.");
                 }
                 $src = $leaf['src'];
-                // Tabelnavne oversættes efter prefix-reglen.
-                if ($row !== null && count($path) === 2 && $path[0] === 'tables' && is_string($leaf['value'])) {
+                // Starter værdien med miljøets prefix, foreslås det at skifte til det andet miljøs prefix.
+                if ($row !== null && is_string($leaf['value'])) {
                     $value = $leaf['value'];
-                    if ($from === 'prod' && $row['PrefixTest'] !== '') {
-                        $copy = $testCopyName($row, $value);
-                        $dbTablesNow = $pdo instanceof PDO ? sql_base_tables($pdo) : [];
-                        if ($copy !== $value && in_array($copy, $dbTablesNow, true)) {
-                            $src = cfg_string_source($copy);
-                            $edit['notes'][] = "Test peger på testkopien {$copy} (prefix-reglen).";
-                        } else {
-                            $edit['notes'][] = "Testkopien {$copy} findes ikke i databasen, så test peger på samme tabel som prod.";
+                    $fromPrefix = $from === 'prod' ? $row['PrefixProd'] : $row['PrefixTest'];
+                    $toPrefix = $from === 'prod' ? $row['PrefixTest'] : $row['PrefixProd'];
+                    $hasPrefix = $fromPrefix !== '' && $toPrefix !== '' && str_starts_with($value, $fromPrefix)
+                        // fx hnp_test_x i prod, når prod-prefixet er hnp_: har allerede testprefixet
+                        && !(strlen($toPrefix) > strlen($fromPrefix) && str_starts_with($value, $toPrefix));
+                    if ($hasPrefix) {
+                        $switched = $toPrefix . substr($value, strlen($fromPrefix));
+                        $isTable = count($path) === 2 && $path[0] === 'tables';
+                        $dbTablesNow = $isTable && $pdo instanceof PDO ? sql_base_tables($pdo) : [];
+                        $choice = $str('prefix');
+                        if (!in_array($choice, ['skift', 'behold'], true)) {
+                            // Forslag: skift – for tabeller dog ikke, hvis kun tabellen med det gamle prefix findes.
+                            $choice = $isTable && !in_array($switched, $dbTablesNow, true) && in_array($value, $dbTablesNow, true) ? 'behold' : 'skift';
                         }
-                    } elseif ($from === 'test' && $row['PrefixTest'] !== '' && str_starts_with($value, $row['PrefixTest'])) {
-                        $prodName = $row['PrefixProd'] . substr($value, strlen($row['PrefixTest']));
-                        $src = cfg_string_source($prodName);
-                        $edit['notes'][] = "Prod peger på produktionstabellen {$prodName} (prefix-reglen).";
+                        $edit['params']['prefix'] = $choice;
+                        $edit['prefixChoice'] = ['choice' => $choice, 'from' => $fromPrefix, 'to' => $toPrefix,
+                                                 'original' => $value, 'switched' => $switched];
+                        $final = $choice === 'skift' ? $switched : $value;
+                        if ($choice === 'skift') {
+                            $src = cfg_string_source($switched);
+                        }
+                        if ($isTable && !in_array($final, $dbTablesNow, true)) {
+                            $edit['notes'][] = "Bemærk: tabellen {$final} findes ikke i databasen.";
+                        }
                     }
                 }
                 $targets[$to] = ['set', $path, $src];
@@ -1430,6 +1441,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         table.cfg-table td.arrows form { margin:0 0 4px; }
         table.cfg-table td.arrows button { white-space:nowrap; }
         table.cfg-table.only-diff tr.same, table.cfg-table.only-diff tr.group.empty { display:none; }
+        .prefix-choice { padding:10px 12px; margin:0 0 12px; background:#eef3ff; border:1px solid #c9d7f5; border-radius:8px; }
         .cell-actions { display:flex; flex-wrap:wrap; align-items:flex-start; gap:0 12px; margin-top:4px; }
         .cell-actions details.cell-edit { margin-top:0; flex:0 0 auto; }
         .cell-actions details.cell-edit[open] { flex:1 1 100%; }
@@ -1842,6 +1854,28 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             <div id="config-editor"></div>
             <?php if ($cfgEdit !== null): ?>
                 <div class="sql-preview" id="cfg-preview" data-scroll>
+                    <?php if ($cfgEdit['prefixChoice'] !== null): ?>
+                        <?php $pc = $cfgEdit['prefixChoice']; $pcSecret = cfg_is_secret_path(cfg_path_from_json((string)$cfgEdit['params']['path']) ?? []); ?>
+                        <div class="prefix-choice">
+                            <p style="margin:0 0 8px">Værdien starter med prefixet <code><?= h($pc['from']) ?></code>. Skal det skiftes til <code><?= h($pc['to']) ?></code>?</p>
+                            <div class="actions" style="margin:0">
+                                <?php foreach (['skift' => 'Skift prefix', 'behold' => 'Behold værdien'] as $pcValue => $pcLabel): ?>
+                                    <form method="post" style="margin:0">
+                                        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                        <input type="hidden" name="action" value="cfgedit_preview">
+                                        <input type="hidden" name="projekt" value="<?= h($projectName) ?>">
+                                        <input type="hidden" name="op" value="copy">
+                                        <input type="hidden" name="fra" value="<?= h((string)$cfgEdit['params']['fra']) ?>">
+                                        <input type="hidden" name="path" value="<?= h((string)$cfgEdit['params']['path']) ?>">
+                                        <input type="hidden" name="prefix" value="<?= $pcValue ?>">
+                                        <button type="submit" class="small <?= $pc['choice'] === $pcValue ? '' : 'secondary' ?>"<?= $pc['choice'] === $pcValue ? ' aria-pressed="true"' : '' ?>>
+                                            <?= $pc['choice'] === $pcValue ? '✓ ' : '' ?><?= h($pcLabel) ?><?php if (!$pcSecret): ?>: <?= h($pcValue === 'skift' ? $pc['switched'] : $pc['original']) ?><?php endif; ?>
+                                        </button>
+                                    </form>
+                                <?php endforeach; ?>
+                            </div>
+                        </div>
+                    <?php endif; ?>
                     <?php if ($cfgEdit['error'] !== ''): ?>
                         <div class="error" style="margin:0"><?= h($cfgEdit['error']) ?></div>
                         <div class="actions" style="margin-bottom:0"><a class="button secondary" href="<?= h($tabUrl('config')) ?>">Luk</a></div>
