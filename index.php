@@ -459,10 +459,15 @@ $buildConfigEdit = static function (string $name, array $in) use ($readProjectCo
                 break;
 
             case 'delete':
-                $env = $str('miljo') === 'prod' ? 'prod' : 'test';
-                $edit['params']['miljo'] = $env;
-                $targets[$env] = ['delete', $path];
-                $edit['title'] = 'Slet ' . cfg_path_label($path) . " i {$cfgEnvLabels[$env]}.";
+                $envs = array_values(array_intersect(['test', 'prod'], array_filter((array)($in['miljoer'] ?? []), 'is_string')));
+                if (!$envs) {
+                    $envs = [$str('miljo') === 'prod' ? 'prod' : 'test'];
+                }
+                $edit['params']['miljoer'] = $envs;
+                foreach ($envs as $env) {
+                    $targets[$env] = ['delete', $path];
+                }
+                $edit['title'] = 'Slet ' . cfg_path_label($path) . ' i ' . implode(' og ', array_map(static fn($e) => $cfgEnvLabels[$e], $envs)) . '.';
                 break;
 
             case 'add':
@@ -1425,6 +1430,13 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         table.cfg-table td.arrows form { margin:0 0 4px; }
         table.cfg-table td.arrows button { white-space:nowrap; }
         table.cfg-table.only-diff tr.same, table.cfg-table.only-diff tr.group.empty { display:none; }
+        .cell-actions { display:flex; flex-wrap:wrap; align-items:flex-start; gap:0 12px; margin-top:4px; }
+        .cell-actions details.cell-edit { margin-top:0; flex:0 0 auto; }
+        .cell-actions details.cell-edit[open] { flex:1 1 100%; }
+        form.cell-delete { margin:0; display:inline; }
+        td form.cell-delete.row-delete { display:block; }
+        button.link-danger { background:none; border:0; padding:0; color:#b42318; font-size:12px; font-weight:400; cursor:pointer; }
+        button.link-danger:hover { text-decoration:underline; }
         details.cell-edit { margin-top:4px; }
         details.cell-edit > summary { display:inline; font-size:12px; color:var(--accent); cursor:pointer; }
         details.cell-edit form { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0 0; }
@@ -1899,6 +1911,18 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                             <tr class="<?= $isDiff ? 'diff' : 'same' ?>">
                                 <td><strong><?= h($keyLabel) ?></strong>
                                     <?php if ($r['status'] === 'forskel'): ?><br><span class="badge warn">forskellig</span><?php endif; ?>
+                                    <?php if ($r['test'] !== null && $r['prod'] !== null): ?>
+                                        <form method="post" class="cell-delete row-delete" style="margin-top:4px">
+                                            <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                            <input type="hidden" name="action" value="cfgedit_preview">
+                                            <input type="hidden" name="projekt" value="<?= h($projectName) ?>">
+                                            <input type="hidden" name="op" value="delete">
+                                            <input type="hidden" name="miljoer[]" value="test">
+                                            <input type="hidden" name="miljoer[]" value="prod">
+                                            <input type="hidden" name="path" value="<?= h($pathJson) ?>">
+                                            <button type="submit" class="link-danger" title="Slet linjen i både Web og Prod">Slet i begge</button>
+                                        </form>
+                                    <?php endif; ?>
                                 </td>
                                 <?php foreach (['test', 'prod'] as $env): ?>
                                     <?php $leaf = $r[$env]; ?>
@@ -1952,6 +1976,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                                                 <span class="badge <?= $r['note'] === 'testkopi' ? 'ok' : 'warn' ?>"><?= h($r['note'] === 'testkopi' ? 'testkopi' : 'samme tabel som prod') ?></span>
                                             <?php endif; ?>
                                             <?php [$formType, $formValue] = cfg_leaf_form_value($leaf); if ($r['secret']) { $formType = 'tekst'; $formValue = ''; } ?>
+                                            <div class="cell-actions">
                                             <details class="cell-edit">
                                                 <summary>Ret</summary>
                                                 <form method="post" class="edit-form">
@@ -1969,16 +1994,17 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                                                     <input type="<?= $r['secret'] ? 'password' : 'text' ?>" name="vaerdi" value="<?= h($formValue) ?>" autocomplete="off" <?= $r['secret'] ? 'placeholder="Ny værdi"' : '' ?>>
                                                     <button type="submit" class="small">Vis ændring</button>
                                                 </form>
-                                                <form method="post">
-                                                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
-                                                    <input type="hidden" name="action" value="cfgedit_preview">
-                                                    <input type="hidden" name="projekt" value="<?= h($projectName) ?>">
-                                                    <input type="hidden" name="op" value="delete">
-                                                    <input type="hidden" name="miljo" value="<?= $env ?>">
-                                                    <input type="hidden" name="path" value="<?= h($pathJson) ?>">
-                                                    <button type="submit" class="danger small">Slet i <?= $cfgEnvLabels[$env] ?></button>
-                                                </form>
                                             </details>
+                                            <form method="post" class="cell-delete">
+                                                <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                                <input type="hidden" name="action" value="cfgedit_preview">
+                                                <input type="hidden" name="projekt" value="<?= h($projectName) ?>">
+                                                <input type="hidden" name="op" value="delete">
+                                                <input type="hidden" name="miljoer[]" value="<?= $env ?>">
+                                                <input type="hidden" name="path" value="<?= h($pathJson) ?>">
+                                                <button type="submit" class="link-danger" title="Slet linjen i <?= $cfgEnvLabels[$env] ?>/config.php">Slet</button>
+                                            </form>
+                                            </div>
                                         <?php endif; ?>
                                     </td>
                                 <?php endforeach; ?>
