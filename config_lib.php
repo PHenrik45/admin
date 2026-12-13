@@ -193,6 +193,31 @@ function cfg_line_indent(string $code, int $offset): string
     return $m[0];
 }
 
+/** Sidste betydende token før arrayets lukker (null hvis arrayet er tomt). */
+function cfg_last_element_token(array $tokens, int $open, int $close): ?int
+{
+    for ($i = $close - 1; $i > $open; $i--) {
+        if (!cfg_is_insignificant($tokens[$i])) {
+            return $i;
+        }
+    }
+    return null;
+}
+
+/** Indrykningen et nyt element i arrayet [åbner, lukker] skal have. */
+function cfg_entry_indent(string $code, array $tokens, int $open, int $close): string
+{
+    $hasElements = cfg_last_element_token($tokens, $open, $close) !== null;
+    $firstElement = cfg_next_significant($tokens, $open + 1);
+    $entryIndent = $hasElements && $firstElement !== null && $firstElement < $close
+        ? cfg_line_indent($code, $tokens[$firstElement][2])
+        : cfg_line_indent($code, $tokens[$close][2]) . '    ';
+    if ($hasElements && $entryIndent === cfg_line_indent($code, $tokens[$open][2])) {
+        $entryIndent .= '    '; // elementer på samme linje som åbneren
+    }
+    return $entryIndent;
+}
+
 /**
  * Indsætter $entry som sidste element i arrayet [åbner, lukker] og tilføjer komma efter
  * det forrige element om nødvendigt.
@@ -200,25 +225,10 @@ function cfg_line_indent(string $code, int $offset): string
 function cfg_insert_entry(string $code, array $tokens, int $open, int $close, string $entry): string
 {
     $closeOffset = $tokens[$close][2];
-
-    // Sidste betydende token før lukkeren
-    $last = null;
-    for ($i = $close - 1; $i > $open; $i--) {
-        if (!cfg_is_insignificant($tokens[$i])) {
-            $last = $i;
-            break;
-        }
-    }
-    $firstElement = cfg_next_significant($tokens, $open + 1);
+    $last = cfg_last_element_token($tokens, $open, $close);
     $hasElements = $last !== null;
-
     $closerIndent = cfg_line_indent($code, $closeOffset);
-    $entryIndent = $hasElements && $firstElement !== null && $firstElement < $close
-        ? cfg_line_indent($code, $tokens[$firstElement][2])
-        : $closerIndent . '    ';
-    if ($hasElements && $entryIndent === cfg_line_indent($code, $tokens[$open][2])) {
-        $entryIndent .= '    '; // elementer på samme linje som åbneren
-    }
+    $entryIndent = cfg_entry_indent($code, $tokens, $open, $close);
 
     $lineStart = strrpos(substr($code, 0, $closeOffset), "\n");
     $lineStart = $lineStart === false ? 0 : $lineStart + 1;
@@ -295,7 +305,25 @@ function cfg_add_table_to_file(string $file, string $synonym, string $table, str
     if ($code === false) {
         throw new ConfigEditException('Filen kunne ikke læses: ' . $file);
     }
-    $new = cfg_add_table($code, $synonym, $table);
+    cfg_write_file($file, $code, cfg_add_table($code, $synonym, $table), $backupDir, $label);
+}
+
+/**
+ * Skriver $new til $file, hvis filen stadig har indholdet $old. Gemmer først en sikkerhedskopi
+ * af $old i $backupDir (som .php, så den ikke kan læses i browseren) og skriver atomisk.
+ */
+function cfg_write_file(string $file, string $old, string $new, string $backupDir, string $label): void
+{
+    if (!is_file($file)) {
+        throw new ConfigEditException('Filen findes ikke: ' . $file);
+    }
+    if (!is_writable($file) || !is_writable(dirname($file))) {
+        throw new ConfigEditException('Der er ikke skriveadgang til ' . $file);
+    }
+    if (@file_get_contents($file) !== $old) {
+        throw new ConfigEditException('Filen er ændret i mellemtiden. Intet er gemt.');
+    }
+    $code = $old;
 
     if (!is_dir($backupDir) && !@mkdir($backupDir, 0750, true) && !is_dir($backupDir)) {
         throw new ConfigEditException('Mappen til sikkerhedskopier kunne ikke oprettes.');
