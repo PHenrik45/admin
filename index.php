@@ -1057,6 +1057,9 @@ if ($dbRow !== null && !$prefixColumnsMissing && $dbToolError === '') {
         && ($prodPrefix === '' || str_starts_with($t, $prodPrefix))
         && !($testPrefix !== '' && ($testInsideProd || $prodPrefix === '') && str_starts_with($t, $testPrefix))
     ));
+    // Alle tabeller i databasen (valgfrit i formularen), med besked om dem der allerede bruges i prod.
+    $cfgView['all'] = array_map(static fn(string $t): array =>
+        [$t, isset($used[$t]) ? "{$t}  (bruges som {$used[$t]})" : $t], $dbTables);
 }
 
 /* config.php for test og prod side om side, med forskelle. */
@@ -2027,20 +2030,33 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
 
             <?php if ($dbRow !== null && $cfgView !== null && $cfgView['test']['exists'] && $cfgView['prod']['exists']): ?>
                 <h3 id="config-tabeller" style="margin-top:26px">Tilføj tabel fra databasen</h3>
-                <?php if (!$cfgView['candidates'] && $cfgPlan === null): ?>
-                    <p class="muted">Der er ingen <?= $dbRow['PrefixProd'] !== '' ? 'tabeller med prefixet ' . h($dbRow['PrefixProd']) : 'tabeller' ?>, som ikke allerede står i Prod/config.php.</p>
+                <?php if (!$cfgView['all']): ?>
+                    <p class="muted">Der er ingen tabeller i databasen.</p>
                 <?php else: ?>
+                    <?php
+                    $cfgCandidateOptions = array_map(static fn(string $t): array => [$t, $t], $cfgView['candidates']);
+                    $cfgShowAll = !$cfgView['candidates'] || ($cfgInput['table'] !== '' && !in_array($cfgInput['table'], $cfgView['candidates'], true));
+                    ?>
                     <form method="post" class="cfg-form">
                         <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
                         <input type="hidden" name="action" value="deploy_cfgtable_preview">
                         <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
                         <div>
                             <label for="cfg_table">Produktionstabel</label>
-                            <select id="cfg_table" name="cfg_table" required data-prod-prefix="<?= h($dbRow['PrefixProd']) ?>">
-                                <?php foreach ($cfgView['candidates'] as $t): ?>
-                                    <option value="<?= h($t) ?>" <?= $cfgInput['table'] === $t ? 'selected' : '' ?>><?= h($t) ?></option>
+                            <select id="cfg_table" name="cfg_table" required data-prod-prefix="<?= h($dbRow['PrefixProd']) ?>"
+                                    data-candidates="<?= h(json_encode($cfgCandidateOptions, JSON_UNESCAPED_UNICODE)) ?>"
+                                    data-all="<?= h(json_encode($cfgView['all'], JSON_UNESCAPED_UNICODE)) ?>">
+                                <?php foreach ($cfgShowAll ? $cfgView['all'] : $cfgCandidateOptions as [$t, $label]): ?>
+                                    <option value="<?= h($t) ?>" <?= $cfgInput['table'] === $t ? 'selected' : '' ?>><?= h($label) ?></option>
                                 <?php endforeach; ?>
                             </select>
+                            <label class="env-choice" style="margin-top:6px; font-size:13px">
+                                <input type="checkbox" id="cfgShowAll" <?= $cfgShowAll ? 'checked' : '' ?>>
+                                Vis alle tabeller i databasen (<?= count($cfgView['all']) ?>)
+                            </label>
+                            <?php if (!$cfgView['candidates']): ?>
+                                <p class="muted" style="margin:4px 0 0">Alle <?= $dbRow['PrefixProd'] !== '' ? 'tabeller med prefixet ' . h($dbRow['PrefixProd']) : 'tabeller' ?> står allerede i Prod/config.php.</p>
+                            <?php endif; ?>
                         </div>
                         <div>
                             <label for="cfg_synonym">Synonym (bruges i koden)</label>
@@ -2448,6 +2464,17 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             if (cfgSynonym.value === '' || cfgSynonym.value === lastSuggestion) cfgSynonym.value = suggest();
             lastSuggestion = suggest();
         });
+
+        /* Vis alle tabeller i databasen eller kun forslagene. */
+        const showAll = document.getElementById('cfgShowAll');
+        if (showAll) {
+            showAll.addEventListener('change', () => {
+                const current = cfgTable.value;
+                const list = JSON.parse(showAll.checked ? cfgTable.dataset.all : cfgTable.dataset.candidates);
+                cfgTable.replaceChildren(...list.map(([value, label]) => new Option(label, value, false, value === current)));
+                cfgTable.dispatchEvent(new Event('change'));
+            });
+        }
     }
 
     /* config.php: vis kun forskelle (husk valget). */
