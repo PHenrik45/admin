@@ -487,35 +487,87 @@ function cfg_tree_delete(string $code, array $path): string
 }
 
 /**
- * De linjer der ændres mellem $old og $new med op til $context linjer omkring.
- * Returnerer liste af [tegn (' ', '-', '+'), linjenummer, tekst].
+ * Linjeforskellen mellem $old og $new med op til $context uændrede linjer omkring hver ændring.
+ * Returnerer liste af [tegn, linjenummer, tekst], hvor tegn er ' ', '-', '+' eller '…' (udeladte linjer).
  */
 function cfg_line_diff(string $old, string $new, int $context = 2): array
 {
     $a = explode("\n", $old);
     $b = explode("\n", $new);
-    $prefix = 0;
-    $max = min(count($a), count($b));
-    while ($prefix < $max && $a[$prefix] === $b[$prefix]) {
-        $prefix++;
+    $n = count($a);
+    $m = count($b);
+    $pre = 0;
+    while ($pre < $n && $pre < $m && $a[$pre] === $b[$pre]) {
+        $pre++;
     }
-    $suffix = 0;
-    while ($suffix < $max - $prefix && $a[count($a) - 1 - $suffix] === $b[count($b) - 1 - $suffix]) {
-        $suffix++;
+    $suf = 0;
+    while ($suf < $n - $pre && $suf < $m - $pre && $a[$n - 1 - $suf] === $b[$m - 1 - $suf]) {
+        $suf++;
+    }
+    $midA = array_slice($a, $pre, $n - $pre - $suf);
+    $midB = array_slice($b, $pre, $m - $pre - $suf);
+    $x = count($midA);
+    $y = count($midB);
+
+    // Fuld liste af operationer: [tegn, gammelt nr, nyt nr, tekst]
+    $ops = [];
+    for ($i = 0; $i < $pre; $i++) {
+        $ops[] = [' ', $i + 1, $i + 1, $a[$i]];
+    }
+    if ($x * $y <= 4000000) {
+        // Længste fælles delsekvens (LCS) for midten
+        $lcs = array_fill(0, $x + 1, array_fill(0, $y + 1, 0));
+        for ($i = $x - 1; $i >= 0; $i--) {
+            for ($j = $y - 1; $j >= 0; $j--) {
+                $lcs[$i][$j] = $midA[$i] === $midB[$j] ? $lcs[$i + 1][$j + 1] + 1 : max($lcs[$i + 1][$j], $lcs[$i][$j + 1]);
+            }
+        }
+        $i = $j = 0;
+        while ($i < $x || $j < $y) {
+            if ($i < $x && $j < $y && $midA[$i] === $midB[$j]) {
+                $ops[] = [' ', $pre + $i + 1, $pre + $j + 1, $midA[$i]];
+                $i++;
+                $j++;
+            } elseif ($i < $x && ($j >= $y || $lcs[$i + 1][$j] >= $lcs[$i][$j + 1])) {
+                $ops[] = ['-', $pre + $i + 1, 0, $midA[$i]];
+                $i++;
+            } else {
+                $ops[] = ['+', 0, $pre + $j + 1, $midB[$j]];
+                $j++;
+            }
+        }
+    } else {
+        foreach ($midA as $i => $line) {
+            $ops[] = ['-', $pre + $i + 1, 0, $line];
+        }
+        foreach ($midB as $j => $line) {
+            $ops[] = ['+', 0, $pre + $j + 1, $line];
+        }
+    }
+    for ($k = 0; $k < $suf; $k++) {
+        $ops[] = [' ', $n - $suf + $k + 1, $m - $suf + $k + 1, $a[$n - $suf + $k]];
+    }
+
+    // Behold ændringer og $context linjer omkring dem.
+    $keep = [];
+    foreach ($ops as $k => $op) {
+        if ($op[0] !== ' ') {
+            for ($c = max(0, $k - $context); $c <= min(count($ops) - 1, $k + $context); $c++) {
+                $keep[$c] = true;
+            }
+        }
     }
     $lines = [];
-    for ($i = max(0, $prefix - $context); $i < $prefix; $i++) {
-        $lines[] = [' ', $i + 1, $a[$i]];
-    }
-    for ($i = $prefix; $i < count($a) - $suffix; $i++) {
-        $lines[] = ['-', $i + 1, $a[$i]];
-    }
-    for ($i = $prefix; $i < count($b) - $suffix; $i++) {
-        $lines[] = ['+', $i + 1, $b[$i]];
-    }
-    $afterStart = count($b) - $suffix;
-    for ($i = $afterStart; $i < min(count($b), $afterStart + $context); $i++) {
-        $lines[] = [' ', $i + 1, $b[$i]];
+    $last = null;
+    foreach ($ops as $k => $op) {
+        if (!isset($keep[$k])) {
+            continue;
+        }
+        if ($last !== null && $k > $last + 1) {
+            $lines[] = ['…', 0, ''];
+        }
+        $lines[] = [$op[0], $op[0] === '-' ? $op[1] : $op[2], $op[3]];
+        $last = $k;
     }
     return $lines;
 }
