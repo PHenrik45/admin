@@ -40,9 +40,14 @@ if (is_array($pending) && time() > (int)$pending['expires']) {
     $pending = null;
 }
 
-/* Den første admin kan kun oprettes fra en IP i IP-tabellen, og kun mens der ingen brugere er. */
+/*
+ * Opstart: fra en IP i IP-tabellen, og kun mens der ingen tilmeldt admin-enhed findes, kan man oprette
+ * sig som admin, og koden vises også på skærmen (hvis mailen ikke når frem). Det giver ikke mere end
+ * IP-adressen allerede giver i den situation: fuld adgang til admin-siden.
+ */
 $canBootstrap = false;
-if ($ready && auth_count_users($pdo, $t) === 0) {
+$userCount = $ready ? auth_count_users($pdo, $t) : 0;
+if ($ready && auth_count_admin_devices($pdo, $t) === 0) {
     $ipTable = (string)($config['tables']['IP'] ?? 'BudgetIP');
     $ip = (string)($_SERVER['REMOTE_ADDR'] ?? '');
     try {
@@ -57,8 +62,10 @@ if ($ready && auth_count_users($pdo, $t) === 0) {
 $device = $ready ? auth_device($pdo, $t, 'TokenHash', $_COOKIE[AUTH_COOKIE] ?? null) : null;
 
 /** Sender en kode til brugeren med $email (hvis den findes) og husker den i sessionen. */
-$startCode = static function (string $email) use ($pdo, $t, $mail, $codeMinutes, &$pending): bool {
-    $stmt = $pdo->prepare('SELECT ID, Navn, Email FROM ' . auth_qi($t['bruger']) . ' WHERE Email = :e AND Aktiv = 1 LIMIT 1');
+$shownCode = '';
+$mailSent = false;
+$startCode = static function (string $email) use ($pdo, $t, $mail, $codeMinutes, $canBootstrap, &$pending, &$shownCode, &$mailSent): bool {
+    $stmt = $pdo->prepare('SELECT ID, Navn, Email, Admin FROM ' . auth_qi($t['bruger']) . ' WHERE Email = :e AND Aktiv = 1 LIMIT 1');
     $stmt->execute([':e' => $email]);
     $user = $stmt->fetch();
     $code = sprintf('%06d', random_int(0, 999999));
@@ -79,7 +86,12 @@ $startCode = static function (string $email) use ($pdo, $t, $mail, $codeMinutes,
         . "Koden udløber om {$codeMinutes} minutter.\n"
         . 'Anmodningen kom fra IP-adressen ' . ($_SERVER['REMOTE_ADDR'] ?? '') . ".\n\n"
         . "Har du ikke bedt om koden, skal du ikke gøre noget.\n";
-    return auth_send_mail($mail, (string)$user['Email'], 'Kode til tilmelding af enhed', $body);
+    $sent = $mailSent = auth_send_mail($mail, (string)$user['Email'], 'Kode til tilmelding af enhed', $body);
+    if ($canBootstrap && (int)$user['Admin'] === 1) {
+        $shownCode = $code;
+        return true;
+    }
+    return $sent;
 };
 
 if ($ready && $_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -93,7 +105,7 @@ if ($ready && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $error = 'Skriv en gyldig mailadresse.';
         } elseif (count($sent) >= 3) {
             $error = 'Der er sendt for mange koder. Vent et kvarter og prøv igen.';
-        } elseif (empty($mail['aktiv'])) {
+        } elseif (empty($mail['aktiv']) && !$canBootstrap) {
             $error = 'Mail er ikke sat op i admin-mappens config.php, så der kan ikke sendes koder.';
         } else {
             if ($action === 'opret_admin') {
@@ -103,15 +115,24 @@ if ($ready && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 } elseif ($name === '' || strlen($name) > 100) {
                     $error = 'Skriv dit navn.';
                 } else {
-                    $pdo->prepare('INSERT INTO ' . auth_qi($t['bruger']) . ' (Navn, Email, Admin, Aktiv) VALUES (:n, :e, 1, 1)')
-                        ->execute([':n' => $name, ':e' => $email]);
-                    $canBootstrap = false;
+                    $stmt = $pdo->prepare('SELECT Admin, Aktiv FROM ' . auth_qi($t['bruger']) . ' WHERE Email = :e LIMIT 1');
+                    $stmt->execute([':e' => $email]);
+                    $existing = $stmt->fetch();
+                    if ($existing === false) {
+                        $pdo->prepare('INSERT INTO ' . auth_qi($t['bruger']) . ' (Navn, Email, Admin, Aktiv) VALUES (:n, :e, 1, 1)')
+                            ->execute([':n' => $name, ':e' => $email]);
+                    } elseif ((int)$existing['Admin'] !== 1 || (int)$existing['Aktiv'] !== 1) {
+                        $error = 'Mailadressen findes allerede som en bruger, der ikke er aktiv admin.';
+                    }
                 }
             }
             if ($error === '') {
                 $_SESSION['tilmeld_sendt'] = array_merge($sent, [time()]);
                 if ($startCode($email)) {
-                    $message = "Hvis {$email} er oprettet som bruger, er der nu sendt en 6-cifret kode dertil.";
+                    $message = $shownCode !== ''
+                        ? ($mailSent ? "Koden er sendt til {$email}." : 'Mailen kunne ikke sendes.')
+                            . " Da denne IP-adresse er godkendt, og der endnu ikke er tilmeldt en admin-enhed, vises koden her: {$shownCode}"
+                        : "Hvis {$email} er oprettet som bruger, er der nu sendt en 6-cifret kode dertil.";
                 } else {
                     $error = 'Mailen kunne ikke sendes. Prøv igen senere.';
                 }
@@ -256,8 +277,8 @@ if ($ready && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
             <?php if ($canBootstrap): ?>
                 <hr>
-                <h1 style="font-size:18px">Opret den første admin</h1>
-                <p class="muted">Der er endnu ingen brugere. Fra denne godkendte IP-adresse kan du oprette dig selv som admin.</p>
+                <h1 style="font-size:18px">Opret dig som admin</h1>
+                <p class="muted">Der er endnu ingen tilmeldt admin-enhed. Fra denne godkendte IP-adresse kan du oprette dig selv som admin<?= $userCount > 0 ? ' eller tilmelde en enhed til en eksisterende admin' : '' ?>. Koden vises også her på siden.</p>
                 <form method="post">
                     <input type="hidden" name="csrf" value="<?= th($csrf) ?>">
                     <input type="hidden" name="action" value="opret_admin">
