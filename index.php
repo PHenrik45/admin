@@ -128,11 +128,13 @@ if ($pdo instanceof PDO && $ipTableName !== '' && filter_var($visitorIp, FILTER_
 $authTables = auth_tables($config);
 $authReady = $pdo instanceof PDO && auth_tables_exist($pdo, $authTables);
 $authUserCount = 0;
+$authAdminDeviceCount = 0;
 $adminDevice = null;
 $adminCookiePath = rtrim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/Web/admin/index.php')), '/') . '/';
 if ($authReady) {
     try {
         $authUserCount = auth_count_users($pdo, $authTables);
+        $authAdminDeviceCount = auth_count_admin_devices($pdo, $authTables);
     } catch (Throwable $e) {
         $authReady = false;
     }
@@ -150,7 +152,7 @@ if ($authReady) {
         }
     }
 }
-$authByIp = $adminDevice === null && $ipAuthorized && (!$authReady || $authUserCount === 0);
+$authByIp = $adminDevice === null && $ipAuthorized && (!$authReady || $authAdminDeviceCount === 0);
 $isAuthorized = $adminDevice !== null || $authByIp;
 $tilmeldUrl = $adminCookiePath . 'tilmeld.php';
 
@@ -1709,8 +1711,8 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                 <strong>Adgang via IP-adresse.</strong> Opret tabellerne til brugere og enheder (fx i phpMyAdmin), så adgangen i stedet gives til godkendte enheder:
                 <ol class="sql-list" style="list-style:none; padding-left:0"><li><pre><?= h(auth_create_sql($authTables)) ?></pre></li></ol>
             <?php else: ?>
-                <strong>Adgang via IP-adresse.</strong> Tabellerne findes nu. <a href="<?= h($tilmeldUrl) ?>">Opret dig som admin og tilmeld denne enhed</a> –
-                derefter giver IP-adressen ikke længere adgang.
+                <strong>Adgang via IP-adresse.</strong> Tabellerne findes nu. <a href="<?= h($tilmeldUrl) ?>">Opret dig som admin og tilmeld denne enhed</a>.
+                Når en admin-enhed er tilmeldt, giver IP-adressen ikke længere adgang.
             <?php endif; ?>
         </div>
     <?php endif; ?>

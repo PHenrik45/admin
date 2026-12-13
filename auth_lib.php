@@ -113,6 +113,13 @@ function auth_count_users(PDO $pdo, array $t): int
     return (int)$pdo->query('SELECT COUNT(*) FROM ' . auth_qi($t['bruger']))->fetchColumn();
 }
 
+/** Antal aktive admin-enheder. Indtil der findes én, giver den godkendte IP stadig adgang. */
+function auth_count_admin_devices(PDO $pdo, array $t): int
+{
+    return (int)$pdo->query('SELECT COUNT(*) FROM ' . auth_qi($t['enhed']) . ' e JOIN ' . auth_qi($t['bruger']) . ' b ON b.ID = e.BrugerID'
+        . ' WHERE b.Admin = 1 AND b.Aktiv = 1 AND e.Spaerret = 0 AND e.AdminTokenHash IS NOT NULL')->fetchColumn();
+}
+
 function auth_new_token(): string
 {
     return bin2hex(random_bytes(32));
