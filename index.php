@@ -7,6 +7,7 @@ require_once __DIR__ . '/github_lib.php';
 require_once __DIR__ . '/sql_lib.php';
 require_once __DIR__ . '/config_lib.php';
 require_once __DIR__ . '/config_tree_lib.php';
+require_once __DIR__ . '/auth_lib.php';
 
 function h(string $value): string
 {
@@ -108,22 +109,50 @@ $githubPrivateDefault = (bool)($config['github']['private'] ?? true);
 $protectedDirs = array_filter([realpath($templateDir), realpath(__DIR__)]);
 
 /*
- * IP allowlist: only IP addresses present in the table mapped as
- * $config['tables']['IP'] can access database/table information and deploy.
- * On any DB/check error, fail closed and keep website shortcuts visible only.
+ * Adgang til admin-siden: en tilmeldt enhed, der tilhører en admin-bruger (se tilmeld.php).
+ * Indtil brugertabellerne findes og der er oprettet en bruger, giver IP-tabellen
+ * ($config['tables']['IP']) adgang som før. Ved fejl lukkes der (kun Websites vises).
  */
-$isAuthorized = false;
 $visitorIp = $_SERVER['REMOTE_ADDR'] ?? '';
-
+$ipAuthorized = false;
 if ($pdo instanceof PDO && $ipTableName !== '' && filter_var($visitorIp, FILTER_VALIDATE_IP)) {
     try {
         $ipCheck = $pdo->prepare('SELECT 1 FROM ' . quote_identifier($ipTableName) . ' WHERE IP = :ip LIMIT 1');
         $ipCheck->execute([':ip' => $visitorIp]);
-        $isAuthorized = (bool)$ipCheck->fetchColumn();
+        $ipAuthorized = (bool)$ipCheck->fetchColumn();
     } catch (Throwable $e) {
-        $isAuthorized = false;
+        $ipAuthorized = false;
     }
 }
+
+$authTables = auth_tables($config);
+$authReady = $pdo instanceof PDO && auth_tables_exist($pdo, $authTables);
+$authUserCount = 0;
+$adminDevice = null;
+$adminCookiePath = rtrim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/Web/admin/index.php')), '/') . '/';
+if ($authReady) {
+    try {
+        $authUserCount = auth_count_users($pdo, $authTables);
+    } catch (Throwable $e) {
+        $authReady = false;
+    }
+    $adminToken = $_COOKIE[AUTH_ADMIN_COOKIE] ?? null;
+    $adminToken = is_string($adminToken) ? $adminToken : null;
+    $device = $authReady ? auth_device($pdo, $authTables, 'AdminTokenHash', $adminToken) : null;
+    if ($device !== null && $device['Admin']) {
+        $adminDevice = $device;
+        if (auth_touch($pdo, $authTables, $device, AUTH_ADMIN_COOKIE, (string)$adminToken, $adminCookiePath)) {
+            // Forlæng også enhedens nøgle til projekterne.
+            $projectToken = $_COOKIE[AUTH_COOKIE] ?? null;
+            if (is_string($projectToken) && (auth_device($pdo, $authTables, 'TokenHash', $projectToken)['EnhedID'] ?? null) === $device['EnhedID']) {
+                auth_set_cookie(AUTH_COOKIE, $projectToken, '/');
+            }
+        }
+    }
+}
+$authByIp = $adminDevice === null && $ipAuthorized && (!$authReady || $authUserCount === 0);
+$isAuthorized = $adminDevice !== null || $authByIp;
+$tilmeldUrl = $adminCookiePath . 'tilmeld.php';
 
 /* ------------------------------------------------------------------ */
 /* Deploy-tabellen                                                     */
@@ -317,6 +346,7 @@ $projectTabs = [
     'config'        => 'config.php',
     'db'            => 'Database',
     'claude'        => 'Tabeller til Claude',
+    'adgang'        => 'Adgang',
     'indstillinger' => 'Indstillinger',
 ];
 /** Query til et projekts opgave (bruges i links og redirects). */
@@ -1088,6 +1118,76 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                 }
                 redirect_with_flash($selfUrl, 'ok', $message);
 
+            case 'bruger_add':
+            case 'bruger_save':
+            case 'enhed_toggle':
+            case 'enhed_delete':
+            case 'adgang_add':
+            case 'adgang_remove':
+                if (!$authReady) {
+                    redirect_with_flash($selfUrl, 'error', 'Brugertabellerne findes ikke endnu.');
+                }
+                [$tb, $te, $ta] = [quote_identifier($authTables['bruger']), quote_identifier($authTables['enhed']), quote_identifier($authTables['adgang'])];
+                $backProject = is_string($_POST['tilbage_projekt'] ?? null) && in_array($_POST['tilbage_projekt'], $projectNames, true) ? $_POST['tilbage_projekt'] : '';
+                $back = $backProject !== '' ? [$pq($backProject, 'adgang'), 'adgang'] : [[], 'brugere'];
+                $ownUserId = $adminDevice['BrugerID'] ?? 0;
+                $ownDeviceId = $adminDevice['EnhedID'] ?? 0;
+                $postId = (int)($_POST['id'] ?? 0);
+
+                if ($action === 'bruger_add' || $action === 'bruger_save') {
+                    $navn = trim((string)($_POST['navn'] ?? ''));
+                    $email = strtolower(trim((string)($_POST['email'] ?? '')));
+                    $isAdmin = !empty($_POST['admin']) ? 1 : 0;
+                    $aktiv = $action === 'bruger_add' || !empty($_POST['aktiv']) ? 1 : 0;
+                    if ($navn === '' || strlen($navn) > 100 || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                        redirect_with_flash($selfUrl, 'error', 'Skriv et navn og en gyldig mailadresse.', ...$back);
+                    }
+                    if ($action === 'bruger_save' && $postId === $ownUserId && (!$isAdmin || !$aktiv)) {
+                        redirect_with_flash($selfUrl, 'error', 'Du kan ikke fjerne din egen admin-adgang eller deaktivere dig selv.', ...$back);
+                    }
+                    try {
+                        if ($action === 'bruger_add') {
+                            $pdo->prepare("INSERT INTO {$tb} (Navn, Email, Admin, Aktiv) VALUES (:n, :e, :a, 1)")
+                                ->execute([':n' => $navn, ':e' => $email, ':a' => $isAdmin]);
+                            redirect_with_flash($selfUrl, 'ok', "{$navn} er oprettet. Brugeren tilmelder selv sin enhed på {$tilmeldUrl} med mailadressen {$email}.", ...$back);
+                        }
+                        $pdo->prepare("UPDATE {$tb} SET Navn = :n, Email = :e, Admin = :a, Aktiv = :ak WHERE ID = :id")
+                            ->execute([':n' => $navn, ':e' => $email, ':a' => $isAdmin, ':ak' => $aktiv, ':id' => $postId]);
+                    } catch (PDOException $e) {
+                        redirect_with_flash($selfUrl, 'error', 'Mailadressen bruges allerede af en anden bruger.', ...$back);
+                    }
+                    redirect_with_flash($selfUrl, 'ok', "{$navn} er gemt.", ...$back);
+                }
+                if ($action === 'enhed_toggle' || $action === 'enhed_delete') {
+                    if ($postId === $ownDeviceId) {
+                        redirect_with_flash($selfUrl, 'error', 'Du kan ikke spærre eller slette den enhed, du bruger lige nu.', ...$back);
+                    }
+                    if ($action === 'enhed_toggle') {
+                        $pdo->prepare("UPDATE {$te} SET Spaerret = 1 - Spaerret WHERE ID = :id")->execute([':id' => $postId]);
+                        redirect_with_flash($selfUrl, 'ok', 'Enheden er ' . (!empty($_POST['spaer']) ? 'spærret.' : 'åbnet igen.'), ...$back);
+                    }
+                    $pdo->prepare("DELETE FROM {$te} WHERE ID = :id")->execute([':id' => $postId]);
+                    redirect_with_flash($selfUrl, 'ok', 'Enheden er slettet. Den skal tilmeldes igen for at få adgang.', ...$back);
+                }
+                if ($action === 'adgang_add') {
+                    $brugerId = (int)($_POST['bruger_id'] ?? 0);
+                    $projekt = is_string($_POST['projekt'] ?? null) ? $_POST['projekt'] : '';
+                    $nummer = filter_var($_POST['nummer'] ?? '', FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 999999999]]);
+                    $beskrivelse = trim((string)($_POST['beskrivelse'] ?? ''));
+                    if (!in_array($projekt, $projectNames, true) || $nummer === false || strlen($beskrivelse) > 100) {
+                        redirect_with_flash($selfUrl, 'error', 'Vælg et projekt og skriv et nummer (1 eller større).', ...$back);
+                    }
+                    try {
+                        $pdo->prepare("INSERT INTO {$ta} (BrugerID, Projekt, Nummer, Beskrivelse) VALUES (:b, :p, :n, :d)")
+                            ->execute([':b' => $brugerId, ':p' => $projekt, ':n' => $nummer, ':d' => $beskrivelse]);
+                    } catch (PDOException $e) {
+                        redirect_with_flash($selfUrl, 'error', 'Brugeren har allerede det nummer i projektet, eller brugeren findes ikke.', ...$back);
+                    }
+                    redirect_with_flash($selfUrl, 'ok', "Adgang til {$projekt} nr. {$nummer} er givet.", ...$back);
+                }
+                $pdo->prepare("DELETE FROM {$ta} WHERE ID = :id")->execute([':id' => $postId]);
+                redirect_with_flash($selfUrl, 'ok', 'Adgangen er fjernet.', ...$back);
+
             case 'project_delete_cancel':
                 $cancelled = (string)($_SESSION['delete_pending']['name'] ?? '');
                 unset($_SESSION['delete_pending']);
@@ -1156,6 +1256,28 @@ if ($dbRow !== null && !$prefixColumnsMissing && $dbToolError === '') {
     $cfgView['all'] = array_map(static fn(string $t): array =>
         [$t, isset($used[$t]) ? "{$t}  (bruges som {$used[$t]})" : $t], $dbTables);
 }
+
+/* Brugere, enheder og adgang (til afsnittet Brugere og projektfanen Adgang). */
+$authUsers = [];
+$authDevicesByUser = [];
+$authAccessByUser = [];
+$authAccessByProject = [];
+if ($isAuthorized && $authReady) {
+    try {
+        $authUsers = $pdo->query('SELECT ID, Navn, Email, Admin, Aktiv FROM ' . quote_identifier($authTables['bruger']) . ' ORDER BY Navn')->fetchAll();
+        foreach ($pdo->query('SELECT ID, BrugerID, Navn, Oprettet, SidstSet, SidstIP, Spaerret, AdminTokenHash IS NOT NULL AS HarAdmin FROM '
+                     . quote_identifier($authTables['enhed']) . ' ORDER BY SidstSet DESC') as $d) {
+            $authDevicesByUser[(int)$d['BrugerID']][] = $d;
+        }
+        foreach ($pdo->query('SELECT ID, BrugerID, Projekt, Nummer, Beskrivelse FROM ' . quote_identifier($authTables['adgang']) . ' ORDER BY Projekt, Nummer') as $a) {
+            $authAccessByUser[(int)$a['BrugerID']][] = $a;
+            $authAccessByProject[strtolower((string)$a['Projekt'])][] = $a;
+        }
+    } catch (Throwable $e) {
+        $authUsers = [];
+    }
+}
+$authUserNames = array_column($authUsers, 'Navn', 'ID');
 
 /* config.php for test og prod side om side, med forskelle. */
 $cfgCompare = null;
@@ -1520,6 +1642,23 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         table.cfg-table td.arrows form { margin:0 0 4px; }
         table.cfg-table td.arrows button { white-space:nowrap; }
         table.cfg-table.only-diff tr.same, table.cfg-table.only-diff tr.group.empty { display:none; }
+        .whoami { margin:-14px 0 18px; font-size:13px; color:var(--muted); }
+        .whoami a { color:var(--accent); }
+        .access-form { display:grid; grid-template-columns:minmax(150px,1fr) minmax(100px,.6fr) minmax(160px,1.4fr) auto; gap:10px 14px; align-items:end; }
+        .access-form label { display:block; font-size:13px; font-weight:600; margin-bottom:4px; }
+        .access-form input[type="text"], .access-form input[type="number"], .access-form select { width:100%; max-width:none; padding:10px 12px; border:1px solid var(--line); border-radius:8px; font:inherit; }
+        .users { display:grid; gap:12px; }
+        .user { border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+        .user.inactive { opacity:.65; }
+        .user-head { display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+        .user-head details.cell-edit[open] { flex:1 1 100%; }
+        .user-cols { display:grid; grid-template-columns:1fr 1fr; gap:14px 24px; margin-top:10px; }
+        .user .sub { font-size:12px; font-weight:700; color:var(--muted); text-transform:uppercase; letter-spacing:.03em; margin-bottom:4px; }
+        .user .line { display:flex; justify-content:space-between; gap:10px; font-size:14px; padding:3px 0; border-bottom:1px dashed #edf0f4; }
+        .access-inline { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+        .access-inline select, .access-inline input { width:auto; padding:5px 8px; font-size:13px; border:1px solid var(--line); border-radius:6px; }
+        .access-inline input[type="number"] { width:80px; }
+        .access-inline input[type="text"] { flex:1 1 120px; }
         .bulk-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px 14px; padding:8px 12px; margin:0 0 8px; background:#f5f7fa; border-radius:8px; }
         .bulk-bar button:disabled { opacity:.5; cursor:default; }
         input.pick { vertical-align:-3px; margin-right:6px; }
@@ -1546,7 +1685,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         .codediff .del { background:#4a1c1c; }
         .codediff .ln { display:inline-block; width:34px; color:#7d8a99; text-align:right; margin-right:8px; }
         .codediff .sign { display:inline-block; width:14px; color:#9fb0c3; }
-        @media (max-width:700px) { body { padding:14px; } .card { padding:15px; } h1 { font-size:23px; } .add-form, .prefix-form, .cfg-form, .cfg-add { grid-template-columns:1fr; } table.cfg-table { table-layout:auto; } }
+        @media (max-width:700px) { body { padding:14px; } .card { padding:15px; } h1 { font-size:23px; } .add-form, .prefix-form, .cfg-form, .cfg-add, .access-form, .user-cols { grid-template-columns:1fr; } table.cfg-table { table-layout:auto; } }
     </style>
 </head>
 <body>
@@ -1554,8 +1693,26 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
     <h1>Maybe – Weboversigt</h1>
     <p class="intro">Genveje til websites og projekter med deploy, config.php og database.</p>
 
+    <?php if ($adminDevice !== null): ?>
+        <p class="whoami">Du er genkendt som <strong><?= h((string)$adminDevice['Navn']) ?></strong> på <?= h((string)$adminDevice['EnhedNavn']) ?> · <a href="<?= h($tilmeldUrl) ?>">Enhed</a></p>
+    <?php elseif (!$isAuthorized): ?>
+        <p class="whoami"><a href="<?= h($tilmeldUrl) ?>">Tilmeld denne enhed</a></p>
+    <?php endif; ?>
+
     <?php if (is_array($flash)): ?>
         <div class="<?= $flash['type'] === 'ok' ? 'success' : 'error' ?>"><?= h((string)$flash['text']) ?></div>
+    <?php endif; ?>
+
+    <?php if ($authByIp): ?>
+        <div class="error" style="white-space:normal">
+            <?php if (!$authReady): ?>
+                <strong>Adgang via IP-adresse.</strong> Opret tabellerne til brugere og enheder (fx i phpMyAdmin), så adgangen i stedet gives til godkendte enheder:
+                <ol class="sql-list" style="list-style:none; padding-left:0"><li><pre><?= h(auth_create_sql($authTables)) ?></pre></li></ol>
+            <?php else: ?>
+                <strong>Adgang via IP-adresse.</strong> Tabellerne findes nu. <a href="<?= h($tilmeldUrl) ?>">Opret dig som admin og tilmeld denne enhed</a> –
+                derefter giver IP-adressen ikke længere adgang.
+            <?php endif; ?>
+        </div>
     <?php endif; ?>
 
     <section class="card">
@@ -2406,6 +2563,83 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         <?php elseif ($projectTab === 'claude'): ?>
             <?= $mysqlHtml ?>
 
+        <?php elseif ($projectTab === 'adgang'): ?>
+            <?php if (!$authReady): ?>
+                <p class="muted">Brugertabellerne findes ikke endnu (se øverst på siden).</p>
+            <?php else: ?>
+                <?php $projectAccess = $authAccessByProject[strtolower($projectName)] ?? []; ?>
+                <p class="muted">Brugere med adgang til <?= h($projectName) ?> i både test og prod. Nummeret bestemmer, hvad brugeren ser (fx hvilket budget). Admin har altid adgang og kan vælge nummer.</p>
+                <?php if ($projectAccess): ?>
+                    <table class="list">
+                        <thead><tr><th>Bruger</th><th>Nummer</th><th>Beskrivelse</th><th></th></tr></thead>
+                        <tbody>
+                        <?php foreach ($projectAccess as $a): ?>
+                            <tr>
+                                <td><?= h((string)($authUserNames[(int)$a['BrugerID']] ?? '?')) ?></td>
+                                <td><strong><?= (int)$a['Nummer'] ?></strong></td>
+                                <td><?= h((string)$a['Beskrivelse']) ?></td>
+                                <td>
+                                    <form method="post" style="margin:0">
+                                        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                        <input type="hidden" name="action" value="adgang_remove">
+                                        <input type="hidden" name="id" value="<?= (int)$a['ID'] ?>">
+                                        <input type="hidden" name="tilbage_projekt" value="<?= h($projectName) ?>">
+                                        <button type="submit" class="link-danger">Fjern</button>
+                                    </form>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                <?php else: ?>
+                    <p class="muted">Ingen brugere har adgang endnu.</p>
+                <?php endif; ?>
+
+                <?php if ($authUsers): ?>
+                    <h3 style="margin-top:22px">Giv adgang</h3>
+                    <form method="post" class="access-form">
+                        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                        <input type="hidden" name="action" value="adgang_add">
+                        <input type="hidden" name="projekt" value="<?= h($projectName) ?>">
+                        <input type="hidden" name="tilbage_projekt" value="<?= h($projectName) ?>">
+                        <div><label for="accUser">Bruger</label>
+                            <select id="accUser" name="bruger_id" required>
+                                <?php foreach ($authUsers as $u): ?><option value="<?= (int)$u['ID'] ?>"><?= h((string)$u['Navn']) ?></option><?php endforeach; ?>
+                            </select></div>
+                        <div><label for="accNr">Nummer</label><input type="number" id="accNr" name="nummer" min="1" required></div>
+                        <div><label for="accDesc">Beskrivelse</label><input type="text" id="accDesc" name="beskrivelse" maxlength="100" placeholder="Fx Annes budget"></div>
+                        <div><button type="submit">Giv adgang</button></div>
+                    </form>
+                <?php else: ?>
+                    <p class="muted">Opret først brugere under <a href="#brugere">Brugere</a>.</p>
+                <?php endif; ?>
+
+                <h3 style="margin-top:22px">Brug i projektets kode</h3>
+                <p class="muted">Sæt dette øverst i projektets sider (før output og før en evt. session_start()). Det virker i både Web og Prod.</p>
+                <div class="actions"><button type="button" class="copy-btn" data-target="adgangSnippet">Kopiér til Claude</button></div>
+                <textarea id="adgangSnippet" readonly spellcheck="false" style="min-height:230px"><?= h("<?php
+"
+                    . "// Adgang: enheden skal være tilmeldt, og brugeren skal have adgang til {$projectName}.
+"
+                    . "require dirname(__DIR__, 2) . '/Web/admin/adgang.php';
+"
+                    . "\$bruger = adgang_kraev();
+"
+                    . "// \$bruger['nummer']  – det nummer brugeren ser (int, eller null for admin uden valgt nummer)
+"
+                    . "// \$bruger['numre']   – alle numre brugeren har adgang til: [['nummer' => 12, 'beskrivelse' => '…'], …]
+"
+                    . "// \$bruger['navn'], \$bruger['email'], \$bruger['admin'] (bool), \$bruger['miljo'] ('test' eller 'prod')
+"
+                    . "// Brug ALTID nummeret i SQL, fx: WHERE BudgetID = :nummer
+
+"
+                    . "// Valg af nummer (vises kun, hvis brugeren har flere numre eller er admin):
+"
+                    . "echo adgang_vaelger();
+") ?></textarea>
+            <?php endif; ?>
+
         <?php elseif ($projectTab === 'indstillinger'): ?>
             <?php if ($projectRow !== null): ?>
                 <h3>Beskrivelse</h3>
@@ -2475,6 +2709,117 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         <?php endif; ?>
         </div>
     </section>
+    <?php endif; ?>
+
+    <?php if ($authReady): ?>
+    <details class="card" id="brugere">
+        <summary><h2>Brugere</h2></summary>
+        <p class="muted">Brugere tilmelder selv deres enheder på <a href="<?= h($tilmeldUrl) ?>"><?= h($tilmeldUrl) ?></a> med en kode på mail. Kun admin-brugere har adgang til denne side.</p>
+        <?php if ($authUsers): ?>
+            <div class="users">
+            <?php foreach ($authUsers as $u): ?>
+                <?php $uid = (int)$u['ID']; $isMe = $uid === (int)($adminDevice['BrugerID'] ?? 0); ?>
+                <div class="user <?= $u['Aktiv'] ? '' : 'inactive' ?>">
+                    <div class="user-head">
+                        <div>
+                            <strong><?= h((string)$u['Navn']) ?></strong>
+                            <?php if ($u['Admin']): ?><span class="badge warn">admin</span><?php endif; ?>
+                            <?php if (!$u['Aktiv']): ?><span class="badge err">deaktiveret</span><?php endif; ?>
+                            <?php if ($isMe): ?><span class="badge ok">dig</span><?php endif; ?>
+                            <div class="muted"><?= h((string)$u['Email']) ?></div>
+                        </div>
+                        <details class="cell-edit">
+                            <summary>Ret</summary>
+                            <form method="post">
+                                <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                <input type="hidden" name="action" value="bruger_save">
+                                <input type="hidden" name="id" value="<?= $uid ?>">
+                                <input type="text" name="navn" value="<?= h((string)$u['Navn']) ?>" required maxlength="100" aria-label="Navn">
+                                <input type="text" name="email" value="<?= h((string)$u['Email']) ?>" required maxlength="190" aria-label="Mail">
+                                <label class="env-choice"><input type="checkbox" name="admin" value="1" <?= $u['Admin'] ? 'checked' : '' ?> <?= $isMe ? 'disabled' : '' ?>> Admin</label>
+                                <label class="env-choice"><input type="checkbox" name="aktiv" value="1" <?= $u['Aktiv'] ? 'checked' : '' ?> <?= $isMe ? 'disabled' : '' ?>> Aktiv</label>
+                                <?php if ($isMe): ?><input type="hidden" name="admin" value="1"><input type="hidden" name="aktiv" value="1"><?php endif; ?>
+                                <button type="submit" class="small">Gem</button>
+                            </form>
+                        </details>
+                    </div>
+
+                    <div class="user-cols">
+                        <div>
+                            <div class="sub">Enheder</div>
+                            <?php foreach ($authDevicesByUser[$uid] ?? [] as $d): ?>
+                                <?php $isThis = (int)$d['ID'] === (int)($adminDevice['EnhedID'] ?? 0); ?>
+                                <div class="line">
+                                    <span><?= h((string)$d['Navn']) ?>
+                                        <?php if ($d['Spaerret']): ?><span class="badge err">spærret</span><?php endif; ?>
+                                        <?php if ($isThis): ?><span class="badge ok">denne</span><?php endif; ?>
+                                        <span class="muted">· sidst <?= $d['SidstSet'] ? h(date('d.m.Y H:i', (int)strtotime((string)$d['SidstSet']))) : '–' ?><?= $d['SidstIP'] ? ' fra ' . h((string)$d['SidstIP']) : '' ?></span>
+                                    </span>
+                                    <?php if (!$isThis): ?>
+                                        <span>
+                                            <form method="post" class="cell-delete">
+                                                <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                                <input type="hidden" name="action" value="enhed_toggle">
+                                                <input type="hidden" name="id" value="<?= (int)$d['ID'] ?>">
+                                                <input type="hidden" name="spaer" value="<?= $d['Spaerret'] ? '' : '1' ?>">
+                                                <button type="submit" class="link-danger"><?= $d['Spaerret'] ? 'Åbn' : 'Spær' ?></button>
+                                            </form>
+                                            <form method="post" class="cell-delete" onsubmit="return confirm('Slet enheden? Den skal tilmeldes igen for at få adgang.');">
+                                                <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                                <input type="hidden" name="action" value="enhed_delete">
+                                                <input type="hidden" name="id" value="<?= (int)$d['ID'] ?>">
+                                                <button type="submit" class="link-danger">Slet</button>
+                                            </form>
+                                        </span>
+                                    <?php endif; ?>
+                                </div>
+                            <?php endforeach; ?>
+                            <?php if (empty($authDevicesByUser[$uid])): ?><div class="muted">Ingen tilmeldte enheder endnu.</div><?php endif; ?>
+                        </div>
+                        <div>
+                            <div class="sub">Adgang til projekter</div>
+                            <?php foreach ($authAccessByUser[$uid] ?? [] as $a): ?>
+                                <div class="line">
+                                    <span><?= h((string)$a['Projekt']) ?> <strong>nr. <?= (int)$a['Nummer'] ?></strong><?= $a['Beskrivelse'] !== '' ? ' <span class="muted">· ' . h((string)$a['Beskrivelse']) . '</span>' : '' ?></span>
+                                    <form method="post" class="cell-delete">
+                                        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                        <input type="hidden" name="action" value="adgang_remove">
+                                        <input type="hidden" name="id" value="<?= (int)$a['ID'] ?>">
+                                        <button type="submit" class="link-danger">Fjern</button>
+                                    </form>
+                                </div>
+                            <?php endforeach; ?>
+                            <?php if ($u['Admin']): ?><div class="muted">Admin har adgang til alle projekter.</div><?php endif; ?>
+                            <form method="post" class="access-inline">
+                                <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                <input type="hidden" name="action" value="adgang_add">
+                                <input type="hidden" name="bruger_id" value="<?= $uid ?>">
+                                <select name="projekt" required aria-label="Projekt">
+                                    <?php foreach ($projectNames as $pn): ?><option value="<?= h($pn) ?>"><?= h($pn) ?></option><?php endforeach; ?>
+                                </select>
+                                <input type="number" name="nummer" min="1" required placeholder="Nr." aria-label="Nummer">
+                                <input type="text" name="beskrivelse" maxlength="100" placeholder="Beskrivelse" aria-label="Beskrivelse">
+                                <button type="submit" class="secondary small">Giv adgang</button>
+                            </form>
+                        </div>
+                    </div>
+                </div>
+            <?php endforeach; ?>
+            </div>
+        <?php else: ?>
+            <p class="muted">Der er ingen brugere endnu.</p>
+        <?php endif; ?>
+
+        <h3 style="margin-top:22px">Ny bruger</h3>
+        <form method="post" class="access-form">
+            <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+            <input type="hidden" name="action" value="bruger_add">
+            <div><label for="nyNavn">Navn</label><input type="text" id="nyNavn" name="navn" required maxlength="100"></div>
+            <div><label for="nyEmail">Mailadresse</label><input type="text" id="nyEmail" name="email" required maxlength="190" inputmode="email"></div>
+            <div><label>&nbsp;</label><label class="env-choice"><input type="checkbox" name="admin" value="1"> Admin</label></div>
+            <div><button type="submit">Opret bruger</button></div>
+        </form>
+    </details>
     <?php endif; ?>
 
     <details class="card" id="nyt-projekt" <?= isset($_GET['ny']) ? 'open' : '' ?>>
