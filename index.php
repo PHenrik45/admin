@@ -6,6 +6,7 @@ require_once __DIR__ . '/project_lib.php';
 require_once __DIR__ . '/github_lib.php';
 require_once __DIR__ . '/sql_lib.php';
 require_once __DIR__ . '/config_lib.php';
+require_once __DIR__ . '/config_tree_lib.php';
 
 function h(string $value): string
 {
@@ -290,6 +291,233 @@ $suggestions = array_values(array_filter(
 ));
 
 /* ------------------------------------------------------------------ */
+/* Projekter: siden er bygget op om ét valgt projekt (?p=navn&t=opgave) */
+/* ------------------------------------------------------------------ */
+
+$projectNames = $allSites;
+foreach ($registeredNames as $registeredName) {
+    if (!in_array($registeredName, $projectNames, true)) {
+        $projectNames[] = $registeredName;
+    }
+}
+natcasesort($projectNames);
+$projectNames = array_values($projectNames);
+
+$rowByName = static function (string $name) use (&$deployRows): ?array {
+    foreach ($deployRows as $r) {
+        if ($r['Projektnavn'] === $name) {
+            return $r;
+        }
+    }
+    return null;
+};
+$projectTabs = [
+    'oversigt'      => 'Oversigt',
+    'deploy'        => 'Deploy',
+    'config'        => 'config.php',
+    'db'            => 'Database',
+    'claude'        => 'Tabeller til Claude',
+    'indstillinger' => 'Indstillinger',
+];
+/** Query til et projekts opgave (bruges i links og redirects). */
+$pq = static fn(string $name, string $tab = 'oversigt'): array => $tab === 'oversigt' ? ['p' => $name] : ['p' => $name, 't' => $tab];
+
+$projectName = is_string($_GET['p'] ?? null) ? $_GET['p'] : '';
+$projectTab = is_string($_GET['t'] ?? null) && isset($projectTabs[$_GET['t']]) ? $_GET['t'] : 'oversigt';
+// Gamle adresser (?db=ID og ?edit=ID) virker stadig.
+foreach (['db' => 'db', 'edit' => 'deploy'] as $legacyParam => $legacyTab) {
+    if (isset($_GET[$legacyParam], $deployRows[(int)$_GET[$legacyParam]])) {
+        $projectName = $deployRows[(int)$_GET[$legacyParam]]['Projektnavn'];
+        $projectTab = $legacyTab;
+    }
+}
+if (!$isAuthorized || !in_array($projectName, $projectNames, true)) {
+    $projectName = '';
+}
+$projectRow = $projectName !== '' ? $rowByName($projectName) : null;
+
+/* ------------------------------------------------------------------ */
+/* config.php: test og prod side om side                               */
+/* ------------------------------------------------------------------ */
+
+$cfgEnvLabels = ['test' => 'Web', 'prod' => 'Prod'];
+
+/** Læser projektets config.php i test og prod som definitioner. */
+$readProjectConfigs = static function (string $name) use ($projectConfigFiles, $cfgEnvLabels): array {
+    $files = $projectConfigFiles($name);
+    $out = [];
+    foreach ($cfgEnvLabels as $env => $label) {
+        $state = ['path' => $files[$env], 'label' => "{$label}/{$name}/config.php", 'exists' => false, 'error' => '', 'code' => '', 'tree' => null];
+        if ($files[$env] !== null && is_file($files[$env])) {
+            $state['exists'] = true;
+            $code = @file_get_contents($files[$env]);
+            if ($code === false) {
+                $state['error'] = 'Filen kunne ikke læses.';
+            } else {
+                $state['code'] = $code;
+                $state['tree'] = cfg_parse_tree($code);
+                $state['error'] = $state['tree']['error'];
+            }
+        }
+        $out[$env] = $state;
+    }
+    return $out;
+};
+
+/** Om en tabeldefinition i test følger prefix-reglen (testkopien af prods tabel). */
+$isTableRule = static function (array $path, ?array $testLeaf, ?array $prodLeaf, ?array $row) use ($testCopyName): bool {
+    return $row !== null && $row['PrefixTest'] !== '' && count($path) === 2 && $path[0] === 'tables'
+        && $testLeaf !== null && $prodLeaf !== null && is_string($testLeaf['value']) && is_string($prodLeaf['value'])
+        && $testLeaf['value'] === $testCopyName($row, $prodLeaf['value']) && $testLeaf['value'] !== $prodLeaf['value'];
+};
+
+/**
+ * Plan for én ændring i config.php (kopiér, ret, slet eller tilføj).
+ * Intet gemmes her; resultatet vises og gemmes først ved cfgedit_apply med samme fingerprint.
+ */
+$buildConfigEdit = static function (string $name, array $in) use ($readProjectConfigs, $rowByName, $testCopyName, $cfgEnvLabels, &$pdo): array {
+    $str = static fn(string $k): string => is_string($in[$k] ?? null) ? $in[$k] : '';
+    $op = $str('op');
+    $edit = ['error' => '', 'title' => '', 'notes' => [], 'files' => [], 'fingerprint' => '',
+             'params' => ['op' => $op], 'secret' => false];
+    $configs = $readProjectConfigs($name);
+    $row = $rowByName($name);
+    $targets = []; // env => ['set', path, src] | ['delete', path]
+
+    try {
+        $path = null;
+        if (in_array($op, ['copy', 'edit', 'delete'], true)) {
+            $path = cfg_path_from_json($str('path'));
+            if ($path === null) {
+                throw new ConfigEditException('Ugyldig definition.');
+            }
+            $edit['params']['path'] = cfg_path_key($path);
+        }
+        $readEnv = static function (string $env) use ($configs, $cfgEnvLabels): array {
+            $c = $configs[$env];
+            if (!$c['exists']) {
+                throw new ConfigEditException("{$c['label']} findes ikke.");
+            }
+            if ($c['error'] !== '') {
+                throw new ConfigEditException("{$c['label']}: {$c['error']}");
+            }
+            return $c;
+        };
+        $valueFromForm = static function (array $path) use ($str, &$edit): string {
+            $type = $str('type');
+            $value = str_replace("\r\n", "\n", $str('vaerdi'));
+            $edit['params']['type'] = $type;
+            $edit['params']['vaerdi'] = $value;
+            if (cfg_is_secret_path($path) && $type === 'tekst' && $value === '') {
+                throw new ConfigEditException('Skriv den nye værdi.');
+            }
+            return cfg_value_source($type, $value);
+        };
+
+        switch ($op) {
+            case 'copy':
+                $from = $str('fra') === 'test' ? 'test' : 'prod';
+                $to = $from === 'test' ? 'prod' : 'test';
+                $edit['params']['fra'] = $from;
+                $source = $readEnv($from);
+                $leaf = $source['tree']['leaves'][cfg_path_key($path)] ?? null;
+                if ($leaf === null) {
+                    throw new ConfigEditException(cfg_path_label($path) . " findes ikke i {$source['label']}.");
+                }
+                $src = $leaf['src'];
+                // Tabelnavne oversættes efter prefix-reglen.
+                if ($row !== null && count($path) === 2 && $path[0] === 'tables' && is_string($leaf['value'])) {
+                    $value = $leaf['value'];
+                    if ($from === 'prod' && $row['PrefixTest'] !== '') {
+                        $copy = $testCopyName($row, $value);
+                        $dbTablesNow = $pdo instanceof PDO ? sql_base_tables($pdo) : [];
+                        if ($copy !== $value && in_array($copy, $dbTablesNow, true)) {
+                            $src = cfg_string_source($copy);
+                            $edit['notes'][] = "Test peger på testkopien {$copy} (prefix-reglen).";
+                        } else {
+                            $edit['notes'][] = "Testkopien {$copy} findes ikke i databasen, så test peger på samme tabel som prod.";
+                        }
+                    } elseif ($from === 'test' && $row['PrefixTest'] !== '' && str_starts_with($value, $row['PrefixTest'])) {
+                        $prodName = $row['PrefixProd'] . substr($value, strlen($row['PrefixTest']));
+                        $src = cfg_string_source($prodName);
+                        $edit['notes'][] = "Prod peger på produktionstabellen {$prodName} (prefix-reglen).";
+                    }
+                }
+                $targets[$to] = ['set', $path, $src];
+                $edit['title'] = 'Kopiér ' . cfg_path_label($path) . " fra {$cfgEnvLabels[$from]} til {$cfgEnvLabels[$to]}.";
+                break;
+
+            case 'edit':
+                $env = $str('miljo') === 'prod' ? 'prod' : 'test';
+                $edit['params']['miljo'] = $env;
+                $c = $readEnv($env);
+                if (!isset($c['tree']['leaves'][cfg_path_key($path)])) {
+                    throw new ConfigEditException(cfg_path_label($path) . " findes ikke i {$c['label']}.");
+                }
+                $targets[$env] = ['set', $path, $valueFromForm($path)];
+                $edit['title'] = 'Ret ' . cfg_path_label($path) . " i {$cfgEnvLabels[$env]}.";
+                break;
+
+            case 'delete':
+                $env = $str('miljo') === 'prod' ? 'prod' : 'test';
+                $edit['params']['miljo'] = $env;
+                $targets[$env] = ['delete', $path];
+                $edit['title'] = 'Slet ' . cfg_path_label($path) . " i {$cfgEnvLabels[$env]}.";
+                break;
+
+            case 'add':
+                $path = cfg_path_from_text($str('sti'));
+                $edit['params']['sti'] = $str('sti');
+                if ($path === null) {
+                    throw new ConfigEditException('Ugyldig nøgle. Skriv fx mail.emne – brug bogstaver, tal, _ og -, og punktum mellem niveauerne.');
+                }
+                $envs = array_values(array_intersect(['test', 'prod'], array_filter((array)($in['miljoer'] ?? []), 'is_string')));
+                if (!$envs) {
+                    throw new ConfigEditException('Vælg test, prod eller begge.');
+                }
+                $edit['params']['miljoer'] = $envs;
+                $src = $valueFromForm($path);
+                foreach ($envs as $env) {
+                    $c = $readEnv($env);
+                    if (isset($c['tree']['leaves'][cfg_path_key($path)])) {
+                        throw new ConfigEditException(cfg_path_label($path) . " findes allerede i {$c['label']}. Brug Ret i stedet.");
+                    }
+                    $targets[$env] = ['set', $path, $src];
+                }
+                $edit['title'] = 'Tilføj ' . cfg_path_label($path) . ' i ' . implode(' og ', array_map(static fn($e) => $cfgEnvLabels[$e], $envs)) . '.';
+                break;
+
+            default:
+                throw new ConfigEditException('Ukendt ændring.');
+        }
+
+        $edit['secret'] = $path !== null && cfg_is_secret_path($path);
+        foreach ($targets as $env => $target) {
+            $c = $readEnv($env);
+            $new = $target[0] === 'set' ? cfg_tree_set($c['code'], $target[1], $target[2]) : cfg_tree_delete($c['code'], $target[1]);
+            if ($new === $c['code']) {
+                throw new ConfigEditException("{$c['label']} har allerede denne værdi.");
+            }
+            $trees = [$c['tree'], cfg_parse_tree($new)];
+            $diff = array_map(static fn(array $l): array => [$l[0], $l[1], cfg_mask_secrets($l[2], $trees)], cfg_line_diff($c['code'], $new));
+            $edit['files'][$env] = ['path' => $c['path'], 'label' => $c['label'], 'old' => $c['code'], 'new' => $new, 'diff' => $diff];
+        }
+    } catch (ConfigEditException $e) {
+        $edit['error'] = $e->getMessage();
+        $edit['files'] = [];
+        return $edit;
+    } catch (Throwable $e) {
+        $edit['error'] = 'Ændringen kunne ikke laves: ' . $e->getMessage();
+        $edit['files'] = [];
+        return $edit;
+    }
+    $edit['fingerprint'] = hash('sha256', json_encode([$name, $edit['params'],
+        array_map(static fn(array $f): array => [sha1($f['old']), sha1($f['new'])], $edit['files'])]));
+    return $edit;
+};
+$cfgEdit = null;
+
+/* ------------------------------------------------------------------ */
 /* POST-handlinger (kræver IP-adgang og gyldig CSRF-token)             */
 /* ------------------------------------------------------------------ */
 
@@ -329,36 +557,44 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                     ':f' => deploy_format_list(DEPLOY_FORCED_FILES),
                     ':d' => '',
                 ]);
-                redirect_with_flash($selfUrl, 'ok', "Projektet {$name} er tilføjet.");
+                redirect_with_flash($selfUrl, 'ok', "Projektet {$name} er registreret til deploy.", $pq($name));
 
             case 'deploy_remove':
                 if ($row === null) {
                     redirect_with_flash($selfUrl, 'error', 'Linjen findes ikke.');
                 }
                 $pdo->prepare("DELETE FROM {$table} WHERE ID = :id")->execute([':id' => $id]);
-                redirect_with_flash($selfUrl, 'ok', "Projektet {$row['Projektnavn']} er fjernet fra deploy-listen. Ingen filer er slettet.");
+                redirect_with_flash($selfUrl, 'ok', "Projektet {$row['Projektnavn']} er fjernet fra deploy-listen. Ingen filer er slettet.", $pq($row['Projektnavn'], 'indstillinger'));
+
+            case 'deploy_save_description':
+                if ($row === null) {
+                    redirect_with_flash($selfUrl, 'error', 'Linjen findes ikke.');
+                }
+                $description = is_string($_POST['beskrivelse'] ?? null) ? trim($_POST['beskrivelse']) : '';
+                $pdo->prepare("UPDATE {$table} SET Beskrivelse = :b WHERE ID = :id")->execute([':b' => $description, ':id' => $id]);
+                redirect_with_flash($selfUrl, 'ok', "Beskrivelsen for {$row['Projektnavn']} er gemt.", $pq($row['Projektnavn'], 'indstillinger'));
 
             case 'deploy_save_prefixes':
                 if ($row === null) {
                     redirect_with_flash($selfUrl, 'error', 'Linjen findes ikke.');
                 }
                 if ($prefixColumnsMissing) {
-                    redirect_with_flash($selfUrl, 'error', "Kolonnerne til prefixer mangler i Deploy-tabellen. Kør først:\n" . $prefixAlterSql, ['db' => $id], 'database');
+                    redirect_with_flash($selfUrl, 'error', "Kolonnerne til prefixer mangler i Deploy-tabellen. Kør først:\n" . $prefixAlterSql, $pq($row['Projektnavn'], 'db'));
                 }
                 $values = [];
                 foreach (['PrefixTest' => 'prefix_test', 'PrefixProd' => 'prefix_prod', 'PrefixClaude' => 'prefix_claude'] as $column => $field) {
                     $value = is_string($_POST[$field] ?? null) ? trim($_POST[$field]) : '';
                     if (!sql_valid_prefix($value)) {
-                        redirect_with_flash($selfUrl, 'error', "Ugyldigt prefix \"{$value}\". Brug kun bogstaver, tal og _ (max 64 tegn).", ['db' => $id], 'database');
+                        redirect_with_flash($selfUrl, 'error', "Ugyldigt prefix \"{$value}\". Brug kun bogstaver, tal og _ (max 64 tegn).", $pq($row['Projektnavn'], 'db'));
                     }
                     $values[$column] = $value;
                 }
                 if ($values['PrefixTest'] !== '' && $values['PrefixTest'] === $values['PrefixProd']) {
-                    redirect_with_flash($selfUrl, 'error', 'Test- og produktionsprefix må ikke være ens.', ['db' => $id], 'database');
+                    redirect_with_flash($selfUrl, 'error', 'Test- og produktionsprefix må ikke være ens.', $pq($row['Projektnavn'], 'db'));
                 }
                 $pdo->prepare("UPDATE {$table} SET PrefixTest = :t, PrefixProd = :p, PrefixClaude = :c WHERE ID = :id")
                     ->execute([':t' => $values['PrefixTest'], ':p' => $values['PrefixProd'], ':c' => $values['PrefixClaude'], ':id' => $id]);
-                redirect_with_flash($selfUrl, 'ok', "Prefixer for {$row['Projektnavn']} er gemt.", ['db' => $id], 'database');
+                redirect_with_flash($selfUrl, 'ok', "Prefixer for {$row['Projektnavn']} er gemt.", $pq($row['Projektnavn'], 'db'));
 
             case 'deploy_sql_preview':
             case 'deploy_sql_execute':
@@ -368,27 +604,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                 $sqlInput = is_string($_POST['claude_sql'] ?? null) ? str_replace("\r\n", "\n", $_POST['claude_sql']) : '';
                 $dbRowId = $id;
                 if ($row['PrefixClaude'] === '' || $row['PrefixProd'] === '') {
-                    redirect_with_flash($selfUrl, 'error', 'Udfyld både Claudes prefix og produktionsprefix for projektet først.', ['db' => $id], 'database');
+                    redirect_with_flash($selfUrl, 'error', 'Udfyld både Claudes prefix og produktionsprefix for projektet først.', $pq($row['Projektnavn'], 'db'));
                 }
                 if (trim($sqlInput) === '') {
-                    redirect_with_flash($selfUrl, 'error', 'Indsæt SQL-koden fra Claude.', ['db' => $id], 'database');
+                    redirect_with_flash($selfUrl, 'error', 'Indsæt SQL-koden fra Claude.', $pq($row['Projektnavn'], 'db'));
                 }
                 $sqlPreview = sql_process($sqlInput, $row['PrefixClaude'], $row['PrefixProd']);
                 $sqlPreview['fingerprint'] = sql_fingerprint($sqlPreview['statements']);
                 if ($action === 'deploy_sql_preview') {
+                    [$projectName, $projectRow, $projectTab] = [$row['Projektnavn'], $row, 'db'];
                     break; // Vis resultatet på siden – intet udføres.
                 }
 
                 if (!hash_equals($sqlPreview['fingerprint'], (string)($_POST['fingerprint'] ?? ''))) {
-                    redirect_with_flash($selfUrl, 'error', 'SQL-koden eller prefixerne er ændret siden visningen. Intet er udført. Vis SQL igen.', ['db' => $id], 'database');
+                    redirect_with_flash($selfUrl, 'error', 'SQL-koden eller prefixerne er ændret siden visningen. Intet er udført. Vis SQL igen.', $pq($row['Projektnavn'], 'db'));
                 }
                 @set_time_limit(600);
                 $result = sql_execute($pdo, $sqlPreview['statements']);
                 $total = count($sqlPreview['statements']);
                 if ($result['error'] !== null) {
-                    redirect_with_flash($selfUrl, 'error', "{$result['done']} af {$total} sætninger blev udført.\n{$result['error']}\nDe udførte sætninger er ikke rullet tilbage.", ['db' => $id], 'database');
+                    redirect_with_flash($selfUrl, 'error', "{$result['done']} af {$total} sætninger blev udført.\n{$result['error']}\nDe udførte sætninger er ikke rullet tilbage.", $pq($row['Projektnavn'], 'db'));
                 }
-                redirect_with_flash($selfUrl, 'ok', "Alle {$total} sætninger er udført på databasen for {$row['Projektnavn']}.", ['db' => $id], 'database');
+                redirect_with_flash($selfUrl, 'ok', "Alle {$total} sætninger er udført på databasen for {$row['Projektnavn']}.", $pq($row['Projektnavn'], 'db'));
 
             case 'deploy_cfgtable_preview':
             case 'deploy_cfgtable_apply':
@@ -407,20 +644,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                     $cfgInput = ['synonym' => '', 'table' => '', 'mode' => 'same']; // formularen "Tilføj tabel til prod" røres ikke
                 }
                 if ($action === 'deploy_cfgtable_preview') {
+                    [$projectName, $projectRow, $projectTab] = [$row['Projektnavn'], $row, 'config'];
                     break; // Vis planen på siden – intet ændres.
                 }
                 if ($cfgPlan['error'] !== '') {
-                    redirect_with_flash($selfUrl, 'error', $cfgPlan['error'] . "\nIntet er ændret.", ['db' => $id], 'config-tabeller');
+                    redirect_with_flash($selfUrl, 'error', $cfgPlan['error'] . "\nIntet er ændret.", $pq($row['Projektnavn'], 'config'), 'config-tabeller');
                 }
                 if (!hash_equals($cfgPlan['fingerprint'], (string)($_POST['fingerprint'] ?? ''))) {
-                    redirect_with_flash($selfUrl, 'error', 'Tabellerne eller filerne er ændret siden visningen. Intet er ændret. Vis ændringerne igen.', ['db' => $id], 'config-tabeller');
+                    redirect_with_flash($selfUrl, 'error', 'Tabellerne eller filerne er ændret siden visningen. Intet er ændret. Vis ændringerne igen.', $pq($row['Projektnavn'], 'config'), 'config-tabeller');
                 }
 
                 $done = [];
                 if ($cfgPlan['sql']) {
                     $result = sql_execute($pdo, $cfgPlan['sql']);
                     if ($result['error'] !== null) {
-                        redirect_with_flash($selfUrl, 'error', "Testkopien kunne ikke laves. Config-filerne er ikke ændret.\n{$result['error']}", ['db' => $id], 'config-tabeller');
+                        redirect_with_flash($selfUrl, 'error', "Testkopien kunne ikke laves. Config-filerne er ikke ændret.\n{$result['error']}", $pq($row['Projektnavn'], 'config'), 'config-tabeller');
                     }
                     $done[] = "Testkopien {$cfgPlan['testTable']} er oprettet med data fra {$cfgPlan['table']}.";
                 }
@@ -432,10 +670,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                         $done[] = "{$file['label']}: {$file['line']}";
                     } catch (Throwable $e) {
                         redirect_with_flash($selfUrl, 'error', implode("\n", $done) . ($done ? "\n" : '')
-                            . "{$file['label']} kunne ikke ændres: " . $e->getMessage(), ['db' => $id], 'config-tabeller');
+                            . "{$file['label']} kunne ikke ændres: " . $e->getMessage(), $pq($row['Projektnavn'], 'config'), 'config-tabeller');
                     }
                 }
-                redirect_with_flash($selfUrl, 'ok', "Tabellen er tilføjet som {$cfgPlan['synonym']}.\n" . implode("\n", $done), ['db' => $id], 'config-tabeller');
+                redirect_with_flash($selfUrl, 'ok', "Tabellen er tilføjet som {$cfgPlan['synonym']}.\n" . implode("\n", $done), $pq($row['Projektnavn'], 'config'), 'config-tabeller');
+
+            case 'cfgedit_preview':
+            case 'cfgedit_apply':
+                $name = is_string($_POST['projekt'] ?? null) ? $_POST['projekt'] : '';
+                if (!in_array($name, $projectNames, true)) {
+                    redirect_with_flash($selfUrl, 'error', 'Projektet findes ikke.');
+                }
+                $cfgEdit = $buildConfigEdit($name, $_POST);
+                if ($action === 'cfgedit_preview') {
+                    [$projectName, $projectRow, $projectTab] = [$name, $rowByName($name), 'config'];
+                    break; // Vis ændringen på siden – intet gemmes.
+                }
+                if ($cfgEdit['error'] !== '') {
+                    redirect_with_flash($selfUrl, 'error', $cfgEdit['error'] . "\nIntet er gemt.", $pq($name, 'config'), 'config-editor');
+                }
+                if (!hash_equals($cfgEdit['fingerprint'], (string)($_POST['fingerprint'] ?? ''))) {
+                    redirect_with_flash($selfUrl, 'error', 'Config-filen er ændret siden visningen. Intet er gemt. Prøv igen.', $pq($name, 'config'), 'config-editor');
+                }
+                $done = [];
+                foreach ($cfgEdit['files'] as $env => $file) {
+                    try {
+                        cfg_write_file($file['path'], $file['old'], $file['new'], $configBackupDir, $name . '-' . $env);
+                        $done[] = $file['label'];
+                    } catch (Throwable $e) {
+                        redirect_with_flash($selfUrl, 'error', ($done ? 'Gemt: ' . implode(', ', $done) . "\n" : '')
+                            . "{$file['label']} kunne ikke gemmes: " . $e->getMessage(), $pq($name, 'config'), 'config-editor');
+                    }
+                }
+                redirect_with_flash($selfUrl, 'ok', $cfgEdit['title'] . "\nGemt i " . implode(' og ', $done) . '. Sikkerhedskopi i admin/config-backup.', $pq($name, 'config'), 'config-editor');
 
             case 'deploy_copy_prod_test':
                 if ($row === null) {
@@ -443,10 +710,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                 }
                 $plan = sql_copy_plan(sql_base_tables($pdo), $row['PrefixProd'], $row['PrefixTest']);
                 if ($plan['error'] !== '' || !$plan['pairs']) {
-                    redirect_with_flash($selfUrl, 'error', $plan['error'] ?: 'Der er ingen produktionstabeller at kopiere.', ['db' => $id], 'database');
+                    redirect_with_flash($selfUrl, 'error', $plan['error'] ?: 'Der er ingen produktionstabeller at kopiere.', $pq($row['Projektnavn'], 'db'));
                 }
                 if (!hash_equals(sql_fingerprint($plan['statements']), (string)($_POST['fingerprint'] ?? ''))) {
-                    redirect_with_flash($selfUrl, 'error', 'Tabellerne eller prefixerne er ændret siden visningen. Intet er udført. Se planen igen.', ['db' => $id], 'database');
+                    redirect_with_flash($selfUrl, 'error', 'Tabellerne eller prefixerne er ændret siden visningen. Intet er udført. Se planen igen.', $pq($row['Projektnavn'], 'db'));
                 }
                 @set_time_limit(0);
                 $result = sql_execute($pdo, $plan['statements']);
@@ -456,9 +723,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                         $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
                     } catch (Throwable $ignored) {
                     }
-                    redirect_with_flash($selfUrl, 'error', "Kopieringen stoppede. {$result['done']} af " . count($plan['statements']) . " sætninger blev udført.\n{$result['error']}", ['db' => $id], 'database');
+                    redirect_with_flash($selfUrl, 'error', "Kopieringen stoppede. {$result['done']} af " . count($plan['statements']) . " sætninger blev udført.\n{$result['error']}", $pq($row['Projektnavn'], 'db'));
                 }
-                redirect_with_flash($selfUrl, 'ok', count($plan['pairs']) . " produktionstabeller er kopieret til test for {$row['Projektnavn']}.", ['db' => $id], 'database');
+                redirect_with_flash($selfUrl, 'ok', count($plan['pairs']) . " produktionstabeller er kopieret til test for {$row['Projektnavn']}.", $pq($row['Projektnavn'], 'db'));
 
             case 'deploy_save_excludes':
                 if ($row === null) {
@@ -479,24 +746,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                         ':d' => deploy_format_list($folderList),
                         ':id' => $id,
                     ]);
-                redirect_with_flash($selfUrl, 'ok', "Udeladelser for {$row['Projektnavn']} er gemt.");
+                redirect_with_flash($selfUrl, 'ok', "Udeladelser for {$row['Projektnavn']} er gemt.", $pq($row['Projektnavn'], 'deploy'), 'udelad');
 
             case 'deploy_run':
                 if ($row === null) {
                     redirect_with_flash($selfUrl, 'error', 'Linjen findes ikke.');
                 }
                 $name = $row['Projektnavn'];
+                $back = ($_POST['tilbage'] ?? '') === 'projekt' ? $pq($name, 'deploy') : [];
                 $testDir = deploy_project_dir($webRoot, $name);
                 $prodDir = deploy_project_dir($prodRoot, $name);
                 if ($testDir === null || $prodDir === null) {
-                    redirect_with_flash($selfUrl, 'error', "{$name} findes ikke i både Web og Prod.");
+                    redirect_with_flash($selfUrl, 'error', "{$name} findes ikke i både Web og Prod.", $back);
                 }
                 @set_time_limit(300);
                 $files = deploy_excluded_files($row['EkskluderFiler']);
                 $folders = deploy_parse_list($row['EkskluderFoldere']);
                 $changes = deploy_diff($testDir, $prodDir, $files, $folders);
                 if (!$changes) {
-                    redirect_with_flash($selfUrl, 'ok', "{$name}: ingen forskelle – intet at deploye.");
+                    redirect_with_flash($selfUrl, 'ok', "{$name}: ingen forskelle – intet at deploye.", $back);
                 }
                 $result = deploy_copy($testDir, $prodDir, $changes);
                 if ($result['errors']) {
@@ -506,10 +774,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                         $selfUrl,
                         'error',
                         "{$name}: {$result['copied']} af " . count($changes) . " filer kopieret. Fejl:\n"
-                        . implode("\n", $shown) . ($more > 0 ? "\n… og {$more} mere" : '')
+                        . implode("\n", $shown) . ($more > 0 ? "\n… og {$more} mere" : ''),
+                        $back
                     );
                 }
-                redirect_with_flash($selfUrl, 'ok', "{$name} er deployet: {$result['copied']} filer kopieret til produktion.");
+                redirect_with_flash($selfUrl, 'ok', "{$name} er deployet: {$result['copied']} filer kopieret til produktion.", $back);
 
             case 'project_create':
                 $name = is_string($_POST['nyt_navn'] ?? null) ? trim($_POST['nyt_navn']) : '';
@@ -584,10 +853,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                             . "\nDet første deploy fra GitHub starter nu og lægger filerne i Web/{$name}.";
                     } catch (Throwable $e) {
                         redirect_with_flash($selfUrl, 'error', $message . "\n\nGitHub fejlede: " . $e->getMessage()
-                            . "\nMapperne på webhotellet er oprettet. Ret fejlen og gør resten på GitHub i hånden, eller slet projektet og prøv igen.");
+                            . "\nMapperne på webhotellet er oprettet. Ret fejlen og gør resten på GitHub i hånden, eller slet projektet og prøv igen.", $pq($name));
                     }
                 }
-                redirect_with_flash($selfUrl, 'ok', $message);
+                redirect_with_flash($selfUrl, 'ok', $message, $pq($name));
 
             case 'project_delete_request':
                 $name = is_string($_POST['slet_navn'] ?? null) ? $_POST['slet_navn'] : '';
@@ -648,7 +917,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                     'attempts' => 0,
                     'to'       => project_mask_emails((string)$mail['til']),
                 ];
-                redirect_with_flash($selfUrl, 'ok', 'En 4-cifret kode er sendt til ' . project_mask_emails((string)$mail['til']) . '. Indtast den for at bekræfte sletningen.', [], 'slet');
+                redirect_with_flash($selfUrl, 'ok', 'En 4-cifret kode er sendt til ' . project_mask_emails((string)$mail['til']) . '. Indtast den for at bekræfte sletningen.', $pq($name, 'indstillinger'), 'slet');
 
             case 'project_delete_confirm':
                 $pending = $_SESSION['delete_pending'] ?? null;
@@ -668,7 +937,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                     }
                     $_SESSION['delete_pending'] = $pending;
                     $left = $deleteMaxAttempts - $pending['attempts'];
-                    redirect_with_flash($selfUrl, 'error', "Forkert kode. Du har {$left} forsøg tilbage.", [], 'slet');
+                    redirect_with_flash($selfUrl, 'error', "Forkert kode. Du har {$left} forsøg tilbage.", $pq((string)$pending['name'], 'indstillinger'), 'slet');
                 }
                 unset($_SESSION['delete_pending']);
 
@@ -725,8 +994,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                 redirect_with_flash($selfUrl, 'ok', $message);
 
             case 'project_delete_cancel':
+                $cancelled = (string)($_SESSION['delete_pending']['name'] ?? '');
                 unset($_SESSION['delete_pending']);
-                redirect_with_flash($selfUrl, 'ok', 'Sletningen er annulleret. Intet er slettet.');
+                redirect_with_flash($selfUrl, 'ok', 'Sletningen er annulleret. Intet er slettet.',
+                    in_array($cancelled, $projectNames, true) ? $pq($cancelled, 'indstillinger') : []);
 
             default:
                 redirect_with_flash($selfUrl, 'error', 'Ukendt handling.');
@@ -739,8 +1010,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
 $flash = $_SESSION['flash'] ?? null;
 unset($_SESSION['flash']);
 
+/* En sletning der venter på kode vises under projektets indstillinger. */
+if ($isAuthorized && $projectName === '' && is_array($_SESSION['delete_pending'] ?? null)
+    && in_array((string)$_SESSION['delete_pending']['name'], $projectNames, true)) {
+    $projectName = (string)$_SESSION['delete_pending']['name'];
+    $projectRow = $rowByName($projectName);
+    $projectTab = 'indstillinger';
+}
+
 /* Database-værktøjer for et projekt (?db=ID). */
-$dbRow = $deployAvailable ? ($deployRows[$dbRowId] ?? null) : null;
+$dbRow = $deployAvailable ? $projectRow : null;
 $dbTables = [];
 $copyPlan = null;
 $dbToolError = '';
@@ -778,6 +1057,60 @@ if ($dbRow !== null && !$prefixColumnsMissing && $dbToolError === '') {
         && ($prodPrefix === '' || str_starts_with($t, $prodPrefix))
         && !($testPrefix !== '' && ($testInsideProd || $prodPrefix === '') && str_starts_with($t, $testPrefix))
     ));
+}
+
+/* config.php for test og prod side om side, med forskelle. */
+$cfgCompare = null;
+if ($projectName !== '') {
+    $cfgConfigs = $readProjectConfigs($projectName);
+    $envOk = [];
+    $order = [];
+    $groupPaths = [];
+    foreach (['prod', 'test'] as $env) {
+        $envOk[$env] = $cfgConfigs[$env]['exists'] && $cfgConfigs[$env]['error'] === '';
+        if (!$envOk[$env]) {
+            continue;
+        }
+        foreach ($cfgConfigs[$env]['tree']['leaves'] as $k => $leaf) {
+            $order[$k] ??= $leaf['path'];
+        }
+        foreach ($cfgConfigs[$env]['tree']['groups'] as $g) {
+            if ($g['path']) {
+                $groupPaths[implode('.', $g['path'])] = true;
+            }
+        }
+    }
+    $groups = [];
+    $diffCount = 0;
+    foreach ($order as $k => $path) {
+        $testLeaf = $envOk['test'] ? ($cfgConfigs['test']['tree']['leaves'][$k] ?? null) : null;
+        $prodLeaf = $envOk['prod'] ? ($cfgConfigs['prod']['tree']['leaves'][$k] ?? null) : null;
+        $note = '';
+        if (!$envOk['test'] || !$envOk['prod']) {
+            $status = 'ukendt';
+        } elseif ($testLeaf === null) {
+            $status = 'kun_prod';
+        } elseif ($prodLeaf === null) {
+            $status = 'kun_test';
+        } elseif (cfg_leaf_equal($testLeaf, $prodLeaf)) {
+            $status = 'ens';
+            $note = $path[0] === 'tables' && count($path) === 2 ? 'samme tabel' : '';
+        } elseif ($isTableRule($path, $testLeaf, $prodLeaf, $projectRow)) {
+            $status = 'regel';
+            $note = 'testkopi';
+        } else {
+            $status = 'forskel';
+        }
+        if (in_array($status, ['kun_prod', 'kun_test', 'forskel'], true)) {
+            $diffCount++;
+        }
+        $groups[count($path) > 1 ? $path[0] : ''][] = [
+            'key' => $k, 'path' => $path, 'test' => $testLeaf, 'prod' => $prodLeaf,
+            'status' => $status, 'note' => $note, 'secret' => cfg_is_secret_path($path),
+        ];
+    }
+    $cfgCompare = ['configs' => $cfgConfigs, 'envOk' => $envOk, 'groups' => $groups, 'diffCount' => $diffCount,
+                   'groupPaths' => array_keys($groupPaths)];
 }
 
 /* Sletning der venter på kode fra mail. */
@@ -823,8 +1156,8 @@ $editMissing = ['files' => [], 'folders' => []];
 $editFiles = [];
 $editFolders = [];
 $treeLimit = 3000;
-if ($deployAvailable && isset($_GET['edit'])) {
-    $editRow = $deployRows[(int)$_GET['edit']] ?? null;
+if ($deployAvailable && $projectRow !== null && $projectTab === 'deploy') {
+    $editRow = $projectRow;
     if ($editRow !== null) {
         $editFiles = deploy_excluded_files($editRow['EkskluderFiler']);
         $editFolders = deploy_parse_list($editRow['EkskluderFoldere']);
@@ -891,7 +1224,10 @@ $tableFilterProjects = $prefixColumnsMissing ? [] : array_values(array_filter(
     $deployRows,
     static fn(array $r): bool => $r['PrefixTest'] !== '' || $r['PrefixProd'] !== ''
 ));
-$filterProjectId = (int)($_POST['filter_projekt'] ?? 0);
+$filterProjectId = isset($_POST['filter_projekt']) ? (int)$_POST['filter_projekt'] : (int)($projectRow['ID'] ?? 0);
+if (!isset($_POST['prefix']) && $projectRow !== null && $projectRow['PrefixTest'] !== '') {
+    $prefixToRemove = $projectRow['PrefixTest'];
+}
 $filterEnv = ($_POST['filter_miljo'] ?? 'test') === 'prod' ? 'prod' : 'test';
 
 /* Eksempel på config.php (vises kun for godkendte IP-adresser). */
@@ -1054,13 +1390,59 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         .tree .folder { font-weight:600; }
         details summary { cursor:pointer; }
         details ul { margin:6px 0 0; padding-left:18px; max-height:200px; overflow:auto; font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; }
-        @media (max-width:700px) { body { padding:14px; } .card { padding:15px; } h1 { font-size:23px; } .add-form, .prefix-form, .cfg-form { grid-template-columns:1fr; } }
+        .site a.site-name { color:var(--text); }
+        .proj-nav { display:flex; flex-wrap:wrap; gap:6px; }
+        .pill { display:inline-flex; align-items:center; gap:6px; padding:5px 12px; border:1px solid var(--line); border-radius:999px; color:var(--text); text-decoration:none; font-size:14px; background:#fff; }
+        .pill:hover { background:#f5f7fa; }
+        .pill.active { background:var(--accent); border-color:var(--accent); color:#fff; }
+        .pill.new { border-style:dashed; color:var(--accent); }
+        .dot { width:8px; height:8px; border-radius:50%; display:inline-block; }
+        .dot.warn { background:#f79009; }
+        a.proj-link { color:var(--text); text-decoration:none; }
+        .proj-head { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px 20px; }
+        .proj-head .env-links { min-width:240px; }
+        .env.gh { background:#f2f4f7; color:var(--text); border:1px solid var(--line); }
+        .tabs { display:flex; flex-wrap:wrap; gap:2px; margin:16px 0 18px; border-bottom:1px solid var(--line); }
+        .tab { padding:8px 14px; color:var(--muted); text-decoration:none; border-bottom:2px solid transparent; margin-bottom:-1px; font-weight:600; font-size:14px; }
+        .tab:hover { color:var(--text); }
+        .tab.active { color:var(--accent); border-bottom-color:var(--accent); }
+        .tab .count { display:inline-block; min-width:18px; padding:0 6px; border-radius:999px; background:#fff4e5; color:var(--warn); font-size:12px; text-align:center; }
+        .tiles { display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:12px; }
+        .tile { display:flex; flex-direction:column; gap:6px; padding:14px; border:1px solid var(--line); border-radius:10px; color:var(--text); text-decoration:none; }
+        .tile:hover { border-color:var(--accent); }
+        ul.file-list { max-height:260px; overflow:auto; margin:6px 0; padding-left:18px; font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace; }
+        details.inline > summary { cursor:pointer; color:var(--accent); margin:4px 0 8px; }
+        .cfg-toolbar { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px 16px; margin:4px 0 8px; }
+        table.cfg-table { table-layout:fixed; }
+        table.cfg-table tr.group th { background:#f5f7fa; color:var(--text); font-size:13px; text-transform:none; padding:6px 8px; }
+        table.cfg-table tr.diff td { background:#fffaf2; }
+        table.cfg-table td.val { overflow-wrap:anywhere; }
+        table.cfg-table code.v { background:none; padding:0; white-space:pre-wrap; }
+        table.cfg-table th.arrows, table.cfg-table td.arrows { width:120px; text-align:center; }
+        table.cfg-table td.arrows form { margin:0 0 4px; }
+        table.cfg-table td.arrows button { white-space:nowrap; }
+        table.cfg-table.only-diff tr.same, table.cfg-table.only-diff tr.group.empty { display:none; }
+        details.cell-edit { margin-top:4px; }
+        details.cell-edit > summary { display:inline; font-size:12px; color:var(--accent); cursor:pointer; }
+        details.cell-edit form { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0 0; }
+        details.cell-edit select, details.cell-edit input[type="text"], details.cell-edit input[type="password"] { width:auto; flex:1 1 140px; padding:5px 8px; font-size:13px; max-width:none; border:1px solid var(--line); border-radius:6px; }
+        details.cell-edit select { flex:0 0 auto; }
+        .cfg-add { display:grid; grid-template-columns:minmax(160px,1.2fr) auto minmax(160px,1.5fr) auto auto; gap:10px 14px; align-items:end; }
+        .cfg-add > div > label:first-child { display:block; font-size:13px; font-weight:600; margin-bottom:4px; }
+        .cfg-add input[type="text"], .cfg-add select { max-width:none; }
+        .codediff { border-radius:8px; overflow:auto; background:#101820; padding:8px 0; font:12px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace; color:#e7edf5; }
+        .codediff > div { white-space:pre; padding:0 12px; }
+        .codediff .add { background:#123b26; }
+        .codediff .del { background:#4a1c1c; }
+        .codediff .ln { display:inline-block; width:34px; color:#7d8a99; text-align:right; margin-right:8px; }
+        .codediff .sign { display:inline-block; width:14px; color:#9fb0c3; }
+        @media (max-width:700px) { body { padding:14px; } .card { padding:15px; } h1 { font-size:23px; } .add-form, .prefix-form, .cfg-form, .cfg-add { grid-template-columns:1fr; } table.cfg-table { table-layout:auto; } }
     </style>
 </head>
 <body>
 <main>
     <h1>Maybe – Weboversigt</h1>
-    <p class="intro">Genveje til websites, deploy fra test til produktion og udtræk af MySQL-tabelstrukturer.</p>
+    <p class="intro">Genveje til websites og projekter med deploy, config.php og database.</p>
 
     <?php if (is_array($flash)): ?>
         <div class="<?= $flash['type'] === 'ok' ? 'success' : 'error' ?>"><?= h((string)$flash['text']) ?></div>
@@ -1076,7 +1458,11 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                     $prodSiteUrl = in_array($website, $prodDirs, true) ? $prodUrl . '/' . rawurlencode($website) . '/' : null;
                     ?>
                     <div class="site">
-                        <strong><?= h($website) ?></strong>
+                        <?php if ($isAuthorized && in_array($website, $projectNames, true)): ?>
+                            <a class="site-name" href="?<?= h(http_build_query($pq($website))) ?>#projekt"><strong><?= h($website) ?></strong></a>
+                        <?php else: ?>
+                            <strong><?= h($website) ?></strong>
+                        <?php endif; ?>
                         <div class="env-links">
                             <?php if ($testSiteUrl !== null): ?>
                                 <a class="env test" href="<?= h($testSiteUrl) ?>" target="_blank" rel="noopener" title="<?= h($testSiteUrl) ?>">Test</a>
@@ -1126,511 +1512,10 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
     </section>
 
     <?php if ($isAuthorized): ?>
-    <details class="card" id="deploy">
-        <summary><h2>Deploy – sites med test og produktion</h2></summary>
-        <?php if ($deployError !== ''): ?>
-            <div class="error"><?= h($deployError) ?></div>
-        <?php else: ?>
-            <p class="muted">
-                Test: <?= h($webRoot) ?><br>
-                Prod: <?= h($prodRoot) ?><?= is_dir($prodRoot) ? '' : ' (findes ikke)' ?>
-            </p>
-
-            <?php if ($deployRows): ?>
-                <table class="list">
-                    <thead>
-                    <tr><th>Projekt</th><th>Beskrivelse</th><th>Udeladte filer</th><th>Udeladte foldere</th><?php if (!$prefixColumnsMissing): ?><th>Tabelprefixer</th><?php endif; ?><th></th></tr>
-                    </thead>
-                    <tbody>
-                    <?php foreach ($deployRows as $row): ?>
-                        <tr>
-                            <td><strong><?= h($row['Projektnavn']) ?></strong></td>
-                            <td><?= h((string)$row['Beskrivelse']) ?></td>
-                            <td class="paths"><?= h(implode("\n", deploy_excluded_files($row['EkskluderFiler']))) ?></td>
-                            <td class="paths"><?= h(implode("\n", deploy_parse_list($row['EkskluderFoldere']))) ?: '<span class="muted">–</span>' ?></td>
-                            <?php if (!$prefixColumnsMissing): ?>
-                                <td class="prefixes">
-                                    <?php foreach (['Test' => 'PrefixTest', 'Prod' => 'PrefixProd', 'Claude' => 'PrefixClaude'] as $label => $column): ?>
-                                        <div><span class="muted"><?= $label ?>:</span> <?= $row[$column] !== '' ? '<code>' . h($row[$column]) . '</code>' : '<span class="muted">–</span>' ?></div>
-                                    <?php endforeach; ?>
-                                </td>
-                            <?php endif; ?>
-                            <td>
-                                <div class="actions" style="margin:0">
-                                    <a class="button secondary small" href="?edit=<?= (int)$row['ID'] ?>#udelad">Udeladelser</a>
-                                    <a class="button secondary small" href="?db=<?= (int)$row['ID'] ?>#database">Database</a>
-                                    <form method="post" onsubmit="return confirm(<?= h(json_encode("Fjern {$row['Projektnavn']} fra deploy-listen?\nDer slettes ingen filer.", JSON_UNESCAPED_UNICODE)) ?>);" style="margin:0">
-                                        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
-                                        <input type="hidden" name="action" value="deploy_remove">
-                                        <input type="hidden" name="id" value="<?= (int)$row['ID'] ?>">
-                                        <button type="submit" class="danger small">Fjern</button>
-                                    </form>
-                                </div>
-                            </td>
-                        </tr>
-                    <?php endforeach; ?>
-                    </tbody>
-                </table>
-            <?php else: ?>
-                <p class="muted">Ingen projekter er registreret endnu.</p>
-            <?php endif; ?>
-
-            <?php if ($suggestions): ?>
-                <form method="post" class="add-form">
-                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
-                    <input type="hidden" name="action" value="deploy_add">
-                    <div>
-                        <label for="projektnavn">Nyt projekt (findes i både Web og Prod)</label>
-                        <select id="projektnavn" name="projektnavn" required>
-                            <?php foreach ($suggestions as $s): ?>
-                                <option value="<?= h($s) ?>"><?= h($s) ?></option>
-                            <?php endforeach; ?>
-                        </select>
-                    </div>
-                    <div>
-                        <label for="beskrivelse">Beskrivelse</label>
-                        <input type="text" id="beskrivelse" name="beskrivelse" maxlength="1000">
-                    </div>
-                    <div><button type="submit">Tilføj</button></div>
-                </form>
-                <p class="muted">Nye projekter får automatisk <?= h(implode(' og ', DEPLOY_FORCED_FILES)) ?> som udeladte filer.</p>
-            <?php else: ?>
-                <p class="muted">Ingen nye forslag – alle mapper der findes i både Web og Prod er registreret.</p>
-            <?php endif; ?>
-        <?php endif; ?>
-    </details>
-
-    <details class="card" id="projekter" <?= is_array($deletePending) ? 'open' : '' ?>>
-        <summary><h2>Projekter – opret og slet</h2></summary>
-
-        <h3>Opret nyt projekt</h3>
-        <p class="muted">
-            Kopierer skabelonen <?= h($templateDir) ?><?= is_dir($templateDir) ? '' : ' (findes ikke!)' ?>
-            til både Web/&lt;navn&gt; og Prod/&lt;navn&gt;. <?= h(implode(' og ', PROJECT_COPY_SKIP)) ?> kopieres ikke.
-        </p>
-        <form method="post" class="add-form" style="margin-top:8px">
-            <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
-            <input type="hidden" name="action" value="project_create">
-            <div>
-                <label for="nyt_navn">Projektnavn</label>
-                <input type="text" id="nyt_navn" name="nyt_navn" required maxlength="64"
-                       pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}" title="Bogstaver (a-z), tal, - og _" placeholder="Fx MitNyeSite">
-            </div>
-            <div>
-                <label for="ny_beskrivelse">Beskrivelse</label>
-                <input type="text" id="ny_beskrivelse" name="beskrivelse" maxlength="1000">
-            </div>
-            <div><button type="submit">Opret projekt</button></div>
-            <?php if ($deployAvailable): ?>
-                <label class="table-option" style="padding:0; grid-column:1 / -1">
-                    <input type="checkbox" name="registrer" value="1" checked>
-                    <span>Registrér også projektet til deploy</span>
-                </label>
-            <?php endif; ?>
-            <?php if ($githubConfigured): ?>
-                <div style="grid-column:1 / -1; display:flex; flex-wrap:wrap; gap:4px 22px">
-                    <label class="table-option" style="padding:0">
-                        <input type="checkbox" name="github" value="1" checked>
-                        <span>Opret også GitHub-repository <?= h($githubSettings['owner']) ?>/&lt;navn&gt; fra <?= h($githubSettings['template']) ?></span>
-                    </label>
-                    <label class="table-option" style="padding:0">
-                        <input type="checkbox" name="github_privat" value="1" <?= $githubPrivateDefault ? 'checked' : '' ?>>
-                        <span>Privat repository</span>
-                    </label>
-                </div>
-            <?php else: ?>
-                <p class="muted" style="grid-column:1 / -1; margin:0">GitHub er ikke sat op i config.php – der oprettes kun mapper på webhotellet.</p>
-            <?php endif; ?>
-        </form>
-
-        <h3 id="slet" style="margin-top:28px">Slet projekt</h3>
-        <?php if (is_array($deletePending)): ?>
-            <div class="error" style="white-space:normal">
-                Sletning af <strong><?= h((string)$deletePending['name']) ?></strong>
-                fra <?= h(implode(' og ', (array)($deletePending['labels'] ?? $deletePending['envs']))) ?>
-                venter på bekræftelse. Koden er sendt til <?= h((string)$deletePending['to']) ?>
-                og udløber kl. <?= h(date('H:i', (int)$deletePending['expires'])) ?>.
-                Alt slettes permanent<?= !empty($deletePending['github']) ? ', også repository\'et på GitHub med hele dets historik' : '' ?>.
-            </div>
-            <div class="actions">
-                <form method="post" style="display:flex; gap:9px; margin:0">
-                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
-                    <input type="hidden" name="action" value="project_delete_confirm">
-                    <input type="text" name="kode" required inputmode="numeric" pattern="\d{4}" maxlength="4"
-                           autocomplete="one-time-code" placeholder="4-cifret kode" style="max-width:150px" autofocus>
-                    <button type="submit" class="danger">Slet permanent</button>
-                </form>
-                <form method="post" style="margin:0">
-                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
-                    <input type="hidden" name="action" value="project_delete_cancel">
-                    <button type="submit" class="secondary">Annullér</button>
-                </form>
-            </div>
-        <?php elseif ($allSites): ?>
-            <form method="post" class="add-form" style="margin-top:8px">
-                <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
-                <input type="hidden" name="action" value="project_delete_request">
-                <div>
-                    <label for="slet_navn">Projekt</label>
-                    <select id="slet_navn" name="slet_navn" required>
-                        <?php foreach ($allSites as $s): ?>
-                            <option value="<?= h($s) ?>"><?= h($s) ?></option>
-                        <?php endforeach; ?>
-                    </select>
-                </div>
-                <div>
-                    <label>Slet fra</label>
-                    <div class="actions" style="margin:6px 0 0">
-                        <label class="table-option" style="padding:0"><input type="checkbox" name="miljoer[]" value="web" checked> Web (test)</label>
-                        <label class="table-option" style="padding:0"><input type="checkbox" name="miljoer[]" value="prod" checked> Prod</label>
-                        <?php if ($githubConfigured): ?>
-                            <label class="table-option" style="padding:0"><input type="checkbox" name="slet_github" value="1"> GitHub-repository</label>
-                        <?php endif; ?>
-                    </div>
-                </div>
-                <div><button type="submit" class="danger">Send kode på mail</button></div>
-            </form>
-            <p class="muted">Der sendes en 4-cifret kode til mailadressen i config.php. Der slettes først noget, når koden er indtastet. Projektet fjernes også fra deploy-listen.<?php if ($githubConfigured): ?> Afkrydses GitHub-repository, slettes <?= h($githubSettings['owner']) ?>/&lt;projekt&gt; permanent på GitHub.<?php endif; ?></p>
-        <?php else: ?>
-            <p class="muted">Der er ingen projekter at slette.</p>
-        <?php endif; ?>
-    </details>
-
-    <?php if ($dbRow !== null): ?>
-    <details class="card" id="database" open>
-        <summary><h2>Database – <?= h($dbRow['Projektnavn']) ?></h2></summary>
-        <?php if ($prefixColumnsMissing): ?>
-            <div class="error">Kolonnerne til tabelprefixer mangler i Deploy-tabellen. Kør denne SQL i databasen (fx i phpMyAdmin) og genindlæs siden:</div>
-            <ol class="sql-list"><li><pre><?= h($prefixAlterSql) ?></pre></li></ol>
-        <?php else: ?>
-            <?php if ($dbToolError !== ''): ?><div class="error"><?= h($dbToolError) ?></div><?php endif; ?>
-
-            <h3>Tabelprefixer</h3>
-            <form method="post" class="prefix-form">
-                <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
-                <input type="hidden" name="action" value="deploy_save_prefixes">
-                <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
-                <div>
-                    <label for="prefix_test">Testprefix</label>
-                    <input type="text" id="prefix_test" name="prefix_test" value="<?= h($dbRow['PrefixTest']) ?>" maxlength="64" pattern="[A-Za-z0-9_]*" placeholder="Fx test_hnp_">
-                </div>
-                <div>
-                    <label for="prefix_prod">Produktionsprefix</label>
-                    <input type="text" id="prefix_prod" name="prefix_prod" value="<?= h($dbRow['PrefixProd']) ?>" maxlength="64" pattern="[A-Za-z0-9_]*" placeholder="Fx hnp_">
-                </div>
-                <div>
-                    <label for="prefix_claude">Claudes prefix (fjernes)</label>
-                    <input type="text" id="prefix_claude" name="prefix_claude" value="<?= h($dbRow['PrefixClaude']) ?>" maxlength="64" pattern="[A-Za-z0-9_]*" placeholder="Fx tbl_">
-                </div>
-                <div><button type="submit">Gem prefixer</button></div>
-            </form>
-
-            <h3 id="config-tabeller" style="margin-top:26px">Tabeller i config.php</h3>
-            <?php if ($cfgView === null): ?>
-                <p class="muted">Tabellerne kan ikke vises lige nu.</p>
-            <?php else: ?>
-                <?php foreach (['test' => 'Web', 'prod' => 'Prod'] as $env => $label): ?>
-                    <?php if (!$cfgView[$env]['exists']): ?>
-                        <p class="muted"><?= h($label) ?>/<?= h($dbRow['Projektnavn']) ?>/config.php findes ikke.</p>
-                    <?php elseif ($cfgView[$env]['error'] !== ''): ?>
-                        <div class="error"><?= h($label) ?>/config.php: <?= h($cfgView[$env]['error']) ?></div>
-                    <?php elseif (!$cfgView[$env]['found']): ?>
-                        <p class="muted"><?= h($label) ?>/config.php har ingen 'tables'-blok endnu. Den oprettes, når du tilføjer en tabel.</p>
-                    <?php endif; ?>
-                <?php endforeach; ?>
-
-                <?php if ($cfgView['synonyms']): ?>
-                    <table class="list">
-                        <thead><tr><th>Synonym</th><th>Test – Web/<?= h($dbRow['Projektnavn']) ?>/config.php</th><th>Prod – Prod/<?= h($dbRow['Projektnavn']) ?>/config.php</th></tr></thead>
-                        <tbody>
-                        <?php foreach ($cfgView['synonyms'] as $syn): ?>
-                            <?php
-                            $hasTest = array_key_exists($syn, $cfgView['test']['entries']);
-                            $hasProd = array_key_exists($syn, $cfgView['prod']['entries']);
-                            $testVal = $cfgView['test']['entries'][$syn] ?? null;
-                            $prodVal = $cfgView['prod']['entries'][$syn] ?? null;
-                            ?>
-                            <tr>
-                                <td><strong><?= h($syn) ?></strong></td>
-                                <?php foreach ([[$hasTest, $testVal, true], [$hasProd, $prodVal, false]] as [$has, $val, $isTest]): ?>
-                                    <td class="paths">
-                                        <?php if (!$has): ?>
-                                            <span class="badge err">mangler</span>
-                                            <?php if ($isTest && is_string($prodVal) && isset($dbTableSet[$prodVal]) && $cfgView['test']['exists']): ?>
-                                                <form method="post" class="fix-test">
-                                                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
-                                                    <input type="hidden" name="action" value="deploy_cfgtable_preview">
-                                                    <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
-                                                    <input type="hidden" name="cfg_scope" value="test">
-                                                    <input type="hidden" name="cfg_synonym" value="<?= h($syn) ?>">
-                                                    <input type="hidden" name="cfg_table" value="<?= h($prodVal) ?>">
-                                                    <label class="env-choice"><input type="radio" name="cfg_mode" value="same" checked> Samme tabel</label>
-                                                    <label class="env-choice"><input type="radio" name="cfg_mode" value="copy" <?= $dbRow['PrefixTest'] === '' ? 'disabled' : '' ?>> Testkopi</label>
-                                                    <button type="submit" class="secondary small">Tilføj til test</button>
-                                                </form>
-                                            <?php endif; ?>
-                                        <?php elseif ($val === null): ?>
-                                            <span class="muted">(ikke en simpel tekst)</span>
-                                        <?php else: ?>
-                                            <?= h($val) ?>
-                                            <?php if (!isset($dbTableSet[$val])): ?><span class="badge err">findes ikke i databasen</span><?php endif; ?>
-                                            <?php if ($isTest && $hasProd && $prodVal !== null): ?>
-                                                <span class="badge <?= $val === $prodVal ? 'warn' : 'ok' ?>"><?= $val === $prodVal ? 'samme tabel som prod' : 'testkopi' ?></span>
-                                            <?php endif; ?>
-                                        <?php endif; ?>
-                                    </td>
-                                <?php endforeach; ?>
-                            </tr>
-                        <?php endforeach; ?>
-                        </tbody>
-                    </table>
-                <?php else: ?>
-                    <p class="muted">Der er ingen tabeller i projektets config-filer endnu.</p>
-                <?php endif; ?>
-
-                <?php if ($cfgView['test']['exists'] && $cfgView['prod']['exists']): ?>
-                    <p style="margin:18px 0 4px"><strong>Tilføj tabel til prod</strong></p>
-                    <?php if (!$cfgView['candidates'] && $cfgPlan === null): ?>
-                        <p class="muted">Der er ingen <?= $dbRow['PrefixProd'] !== '' ? 'tabeller med prefixet ' . h($dbRow['PrefixProd']) : 'tabeller' ?>, som ikke allerede står i Prod/config.php.</p>
-                    <?php else: ?>
-                        <form method="post" class="cfg-form">
-                            <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
-                            <input type="hidden" name="action" value="deploy_cfgtable_preview">
-                            <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
-                            <div>
-                                <label for="cfg_table">Produktionstabel</label>
-                                <select id="cfg_table" name="cfg_table" required data-prod-prefix="<?= h($dbRow['PrefixProd']) ?>">
-                                    <?php foreach ($cfgView['candidates'] as $t): ?>
-                                        <option value="<?= h($t) ?>" <?= $cfgInput['table'] === $t ? 'selected' : '' ?>><?= h($t) ?></option>
-                                    <?php endforeach; ?>
-                                </select>
-                            </div>
-                            <div>
-                                <label for="cfg_synonym">Synonym (bruges i koden)</label>
-                                <input type="text" id="cfg_synonym" name="cfg_synonym" required maxlength="64" pattern="[A-Za-z_][A-Za-z0-9_]*" value="<?= h($cfgInput['synonym']) ?>">
-                            </div>
-                            <div>
-                                <label>Test skal pege på</label>
-                                <label class="env-choice"><input type="radio" name="cfg_mode" value="same" <?= $cfgInput['mode'] !== 'copy' ? 'checked' : '' ?>> Samme tabel</label>
-                                <label class="env-choice"><input type="radio" name="cfg_mode" value="copy" <?= $cfgInput['mode'] === 'copy' ? 'checked' : '' ?> <?= $dbRow['PrefixTest'] === '' ? 'disabled' : '' ?>>
-                                    En testkopi<?= $dbRow['PrefixTest'] !== '' ? ' (' . h($dbRow['PrefixTest']) . '…)' : ' (kræver testprefix)' ?></label>
-                            </div>
-                            <div><button type="submit" class="secondary">Vis ændringer</button></div>
-                        </form>
-                    <?php endif; ?>
-
-                    <?php if ($cfgPlan !== null): ?>
-                        <div class="sql-preview">
-                            <?php if ($cfgPlan['error'] !== ''): ?>
-                                <div class="error" style="margin:0"><?= h($cfgPlan['error']) ?></div>
-                            <?php else: ?>
-                                <p><strong>Disse ændringer udføres<?= $cfgPlan['scope'] === 'test' ? ' (synonymet ' . h($cfgPlan['synonym']) . ' tilføjes kun i test)' : '' ?>:</strong></p>
-                                <?php if ($cfgPlan['sql']): ?>
-                                    <p class="muted">1. Testkopien <code><?= h($cfgPlan['testTable']) ?></code> oprettes med data fra <code><?= h($cfgPlan['table']) ?></code>:</p>
-                                    <ol class="sql-list">
-                                        <?php foreach ($cfgPlan['sql'] as $statement): ?>
-                                            <li><pre><?= h($statement) ?>;</pre></li>
-                                        <?php endforeach; ?>
-                                    </ol>
-                                <?php elseif ($cfgPlan['mode'] === 'copy'): ?>
-                                    <p class="muted">Testkopien <code><?= h($cfgPlan['testTable']) ?></code> findes allerede og bruges uændret. Der udføres ingen SQL.</p>
-                                <?php endif; ?>
-                                <?php foreach ($cfgPlan['files'] as $file): ?>
-                                    <p class="muted" style="margin:10px 0 4px"><?= h($file['label']) ?> får i <code>'tables'</code> linjen:</p>
-                                    <ol class="sql-list" style="list-style:none; padding-left:0"><li><pre><?= h($file['line']) ?></pre></li></ol>
-                                <?php endforeach; ?>
-                                <p class="muted">Der gemmes en sikkerhedskopi af <?= count($cfgPlan['files']) === 1 ? 'config-filen' : 'begge config-filer' ?> i admin/config-backup.</p>
-                                <form method="post" onsubmit="return confirm(<?= h(json_encode("Tilføj {$cfgPlan['synonym']} til config.php i " . ($cfgPlan['scope'] === 'test' ? 'Web (test)' : 'Prod og Web') . ($cfgPlan['sql'] ? " og opret testkopien {$cfgPlan['testTable']}" : '') . '?', JSON_UNESCAPED_UNICODE)) ?>);">
-                                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
-                                    <input type="hidden" name="action" value="deploy_cfgtable_apply">
-                                    <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
-                                    <input type="hidden" name="cfg_table" value="<?= h($cfgPlan['table']) ?>">
-                                    <input type="hidden" name="cfg_synonym" value="<?= h($cfgPlan['synonym']) ?>">
-                                    <input type="hidden" name="cfg_mode" value="<?= h($cfgPlan['mode']) ?>">
-                                    <input type="hidden" name="cfg_scope" value="<?= h($cfgPlan['scope']) ?>">
-                                    <input type="hidden" name="fingerprint" value="<?= h($cfgPlan['fingerprint']) ?>">
-                                    <div class="actions"><button type="submit" class="danger">Udfør ændringerne</button></div>
-                                </form>
-                            <?php endif; ?>
-                        </div>
-                    <?php endif; ?>
-                <?php endif; ?>
-            <?php endif; ?>
-
-            <h3 style="margin-top:26px">SQL fra Claude → produktion</h3>
-            <?php if ($dbRow['PrefixClaude'] === '' || $dbRow['PrefixProd'] === ''): ?>
-                <p class="muted">Udfyld Claudes prefix og produktionsprefix ovenfor for at bruge denne funktion.</p>
-            <?php else: ?>
-                <p class="muted">
-                    Tabelnavne der starter med <code><?= h($dbRow['PrefixClaude']) ?></code> får i stedet prefixet <code><?= h($dbRow['PrefixProd']) ?></code>.
-                    Kun tabelnavne ændres – kolonner, aliaser, tekst i anførselstegn og kommentarer ændres ikke.
-                    Intet udføres, før du har set resultatet og trykket på knappen.
-                </p>
-                <form method="post">
-                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
-                    <input type="hidden" name="action" value="deploy_sql_preview">
-                    <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
-                    <textarea name="claude_sql" class="sql-input" spellcheck="false" placeholder="Indsæt SQL-koden fra Claude her"><?= h($sqlInput) ?></textarea>
-                    <div class="actions"><button type="submit" class="secondary">Vis SQL til produktion</button></div>
-                </form>
-
-                <?php if ($sqlPreview !== null): ?>
-                    <?php $statementCount = count($sqlPreview['statements']); ?>
-                    <div class="sql-preview">
-                        <p><strong>Denne SQL udføres på databasen (<?= $statementCount ?> <?= $statementCount === 1 ? 'sætning' : 'sætninger' ?>):</strong></p>
-                        <?php if ($sqlPreview['tables']): ?>
-                            <p class="muted">Tabeller efter omdøbning:
-                                <?php foreach ($sqlPreview['tables'] as $t): ?>
-                                    <span class="badge <?= isset($dbTableSet[$t]) ? 'warn' : 'ok' ?>"><?= h($t) ?> – <?= isset($dbTableSet[$t]) ? 'findes' : 'ny' ?></span>
-                                <?php endforeach; ?>
-                            </p>
-                        <?php else: ?>
-                            <div class="error">Der blev ikke fundet nogen tabelnavne, der starter med <?= h($dbRow['PrefixClaude']) ?>. Tjek Claudes prefix.</div>
-                        <?php endif; ?>
-                        <?php if ($sqlPreview['untouched']): ?>
-                            <p class="muted">Ikke ændret (kolonner og aliaser med prefixet):
-                                <?php foreach ($sqlPreview['untouched'] as $name): ?>
-                                    <code><?= h($name) ?></code>
-                                <?php endforeach; ?>
-                            </p>
-                        <?php endif; ?>
-                        <ol class="sql-list">
-                            <?php foreach ($sqlPreview['statements'] as $statement): ?>
-                                <li><pre><?= h($statement) ?>;</pre></li>
-                            <?php endforeach; ?>
-                        </ol>
-                        <?php if ($statementCount > 0): ?>
-                            <form method="post" onsubmit="return confirm(<?= h(json_encode("Udfør {$statementCount} SQL-sætninger på databasen?\nÆndringer af tabeller kan ikke rulles tilbage.", JSON_UNESCAPED_UNICODE)) ?>);">
-                                <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
-                                <input type="hidden" name="action" value="deploy_sql_execute">
-                                <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
-                                <input type="hidden" name="claude_sql" value="<?= h($sqlInput) ?>">
-                                <input type="hidden" name="fingerprint" value="<?= h($sqlPreview['fingerprint']) ?>">
-                                <div class="actions"><button type="submit" class="danger">Udfør <?= $statementCount ?> <?= $statementCount === 1 ? 'sætning' : 'sætninger' ?> på databasen</button></div>
-                            </form>
-                        <?php endif; ?>
-                    </div>
-                <?php endif; ?>
-            <?php endif; ?>
-
-            <h3 style="margin-top:26px">Kopiér produktion → test</h3>
-            <?php if ($copyPlan === null): ?>
-                <p class="muted">Udfyld test- og produktionsprefix ovenfor for at bruge denne funktion.</p>
-            <?php elseif ($copyPlan['error'] !== ''): ?>
-                <p class="muted"><?= h($copyPlan['error']) ?></p>
-            <?php elseif (!$copyPlan['pairs']): ?>
-                <p class="muted">Der er ingen tabeller, der starter med <?= h($dbRow['PrefixProd']) ?>.</p>
-            <?php else: ?>
-                <p class="muted">
-                    Alle tabeller med prefixet <code><?= h($dbRow['PrefixProd']) ?></code> kopieres fuldstændigt (struktur og data) til tabeller med prefixet <code><?= h($dbRow['PrefixTest']) ?></code>.
-                    Eksisterende testtabeller slettes først. Testtabeller uden en tilsvarende produktionstabel røres ikke.
-                    <code>CREATE TABLE … LIKE</code> kopierer kolonner og indeks, men ikke fremmednøgler og triggere.
-                </p>
-                <table class="list">
-                    <thead><tr><th>Produktionstabel</th><th>Testtabel</th><th></th></tr></thead>
-                    <tbody>
-                    <?php foreach ($copyPlan['pairs'] as [$prod, $test, $testExists]): ?>
-                        <tr>
-                            <td class="paths"><?= h($prod) ?></td>
-                            <td class="paths"><?= h($test) ?></td>
-                            <td><span class="badge <?= $testExists ? 'warn' : 'ok' ?>"><?= $testExists ? 'slettes og genskabes' : 'oprettes' ?></span></td>
-                        </tr>
-                    <?php endforeach; ?>
-                    </tbody>
-                </table>
-                <?php if ($copyPlan['skipped']): ?>
-                    <p class="muted">Springes over: <?= h(implode('; ', $copyPlan['skipped'])) ?></p>
-                <?php endif; ?>
-                <p style="margin-top:14px"><strong>Denne SQL udføres (<?= count($copyPlan['statements']) ?> sætninger):</strong></p>
-                <ol class="sql-list">
-                    <?php foreach ($copyPlan['statements'] as $statement): ?>
-                        <li><pre><?= h($statement) ?>;</pre></li>
-                    <?php endforeach; ?>
-                </ol>
-                <form method="post" onsubmit="return confirm(<?= h(json_encode('Slet ' . count(array_filter($copyPlan['pairs'], static fn($p) => $p[2])) . ' testtabeller og kopiér ' . count($copyPlan['pairs']) . " produktionstabeller til test?\nData i testtabellerne går tabt.", JSON_UNESCAPED_UNICODE)) ?>);">
-                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
-                    <input type="hidden" name="action" value="deploy_copy_prod_test">
-                    <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
-                    <input type="hidden" name="fingerprint" value="<?= h(sql_fingerprint($copyPlan['statements'])) ?>">
-                    <div class="actions"><button type="submit" class="danger">Kopiér <?= count($copyPlan['pairs']) ?> produktionstabeller til test</button></div>
-                </form>
-            <?php endif; ?>
-        <?php endif; ?>
-        <div class="actions"><a class="button secondary" href="<?= h($selfUrl) ?>">Luk</a></div>
-    </details>
-    <?php endif; ?>
-
-    <?php if ($editRow !== null): ?>
-    <details class="card" id="udelad" open>
-        <summary><h2>Udeladelser – <?= h($editRow['Projektnavn']) ?></h2></summary>
-    <form method="post">
-        <p class="muted">
-            Markér filer og foldere, der ikke skal kopieres til produktion. En markeret folder udelader alt indhold.
-            <?= h(implode(' og ', DEPLOY_FORCED_FILES)) ?> i projektets rod er altid udeladt.
-        </p>
-        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
-        <input type="hidden" name="action" value="deploy_save_excludes">
-        <input type="hidden" name="id" value="<?= (int)$editRow['ID'] ?>">
-
-        <?php if ($editMissing['files'] || $editMissing['folders']): ?>
-            <p><strong>Gemte udeladelser der ikke findes i test lige nu</strong></p>
-            <div class="tree" style="max-height:160px; margin-bottom:14px">
-                <?php foreach ($editMissing['folders'] as $d): ?>
-                    <label><input type="checkbox" name="folders[]" value="<?= h($d) ?>" checked> <span class="folder"><?= h($d) ?>/</span></label>
-                <?php endforeach; ?>
-                <?php foreach ($editMissing['files'] as $f): ?>
-                    <label><input type="checkbox" name="files[]" value="<?= h($f) ?>" checked> <span><?= h($f) ?></span></label>
-                <?php endforeach; ?>
-            </div>
-        <?php endif; ?>
-
-        <?php if ($editTree): ?>
-            <div class="tree" id="tree">
-                <?php foreach ($editTree as $node): ?>
-                    <?php
-                    $forced = !$node['dir'] && in_array($node['rel'], DEPLOY_FORCED_FILES, true);
-                    $checked = $node['dir'] ? in_array($node['rel'], $editFolders, true) : in_array($node['rel'], $editFiles, true);
-                    ?>
-                    <label style="padding-left:<?= 10 + $node['depth'] * 20 ?>px" data-path="<?= h($node['rel']) ?>" data-dir="<?= $node['dir'] ? '1' : '0' ?>">
-                        <input type="checkbox"
-                               name="<?= $node['dir'] ? 'folders[]' : 'files[]' ?>"
-                               value="<?= h($node['rel']) ?>"
-                            <?= $checked || $forced ? 'checked' : '' ?>
-                            <?= $forced ? 'disabled title="Altid udeladt"' : '' ?>>
-                        <span class="<?= $node['dir'] ? 'folder' : '' ?>"><?= h($node['name']) ?><?= $node['dir'] ? '/' : '' ?></span>
-                    </label>
-                <?php endforeach; ?>
-            </div>
-            <?php if ($editTruncated): ?>
-                <p class="muted">Listen er afkortet ved <?= $treeLimit ?> poster.</p>
-            <?php endif; ?>
-        <?php else: ?>
-            <p class="muted">Projektmappen i Web er tom eller findes ikke.</p>
-        <?php endif; ?>
-
-        <div class="actions">
-            <button type="submit">Gem udeladelser</button>
-            <a class="button secondary" href="<?= h($selfUrl) ?>">Luk</a>
-        </div>
-    </form>
-    </details>
-    <?php endif; ?>
-
-    <details class="card" id="config">
-        <summary><h2>Eksempel på config.php</h2></summary>
-        <?php if ($configExample === null): ?>
-            <p class="muted">Filen config_eksempel.txt blev ikke fundet i admin-mappen.</p>
-        <?php else: ?>
-            <p class="muted">Sådan ser config.php ud. Den rigtige config.php ligger kun på serveren og er ikke med i git.</p>
-            <div class="actions">
-                <button type="button" class="copy-btn" data-target="configExample">Kopiér til Claude</button>
-            </div>
-            <textarea id="configExample" readonly spellcheck="false" style="min-height:260px"><?= h($configExample) ?></textarea>
-        <?php endif; ?>
-    </details>
-
-    <details class="card" id="mysql" <?= ($output !== '' || $errorMessage !== '') ? 'open' : '' ?>>
-        <summary><h2>MySQL – vælg tabeller</h2></summary>
+    <?php
+    /* Blokken "MySQL – vælg tabeller" bruges både under et projekt og alene. */
+    ob_start();
+    ?>
     <form method="post">
         <p class="muted">Vælg de tabeller, som Claude skal arbejde med.</p>
 
@@ -1679,7 +1564,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         <?php endif; ?>
 
         <?php if ($output !== ''): ?>
-            <h2 style="margin-top:24px">Resultat – ren tekst</h2>
+            <h3 style="margin-top:24px" data-scroll>Resultat – ren tekst</h3>
             <div class="actions">
                 <button type="button" class="copy-btn" data-target="result">Kopiér til Claude</button>
             </div>
@@ -1687,6 +1572,794 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             <p class="muted">Kopier hele teksten og indsæt den i Claude.</p>
         <?php endif; ?>
     </form>
+    <?php $mysqlHtml = (string)ob_get_clean(); ?>
+
+    <?php if (is_array($deletePending) && (string)$deletePending['name'] !== $projectName): ?>
+        <div class="error" style="white-space:normal">
+            Sletning af <strong><?= h((string)$deletePending['name']) ?></strong> venter på koden fra mailen.
+            <a href="?<?= h(http_build_query($pq((string)$deletePending['name'], 'indstillinger'))) ?>#slet">Gå til sletningen</a>
+        </div>
+    <?php endif; ?>
+
+    <section class="card" id="projekter">
+        <h2>Projekter</h2>
+        <?php if ($deployError !== ''): ?>
+            <div class="error"><?= h($deployError) ?></div>
+        <?php endif; ?>
+        <nav class="proj-nav">
+            <a class="pill <?= $projectName === '' ? 'active' : '' ?>" href="<?= h($selfUrl) ?>#projekter">Alle projekter</a>
+            <?php foreach ($projectNames as $pn): ?>
+                <?php $pst = $deployStatus[$pn] ?? null; ?>
+                <a class="pill <?= $pn === $projectName ? 'active' : '' ?>" href="?<?= h(http_build_query($pq($pn))) ?>#projekt">
+                    <?= h($pn) ?><?php if ($pst !== null && $pst['error'] === '' && $pst['changes']): ?> <span class="dot warn" title="<?= count($pst['changes']) ?> filer afviger fra prod"></span><?php endif; ?>
+                </a>
+            <?php endforeach; ?>
+            <a class="pill new" href="?ny=1#nyt-projekt">+ Nyt projekt</a>
+        </nav>
+
+        <?php if ($projectName === ''): ?>
+            <?php if ($projectNames): ?>
+                <table class="list" style="margin-top:14px">
+                    <thead><tr><th>Projekt</th><th>Beskrivelse</th><th>Miljøer</th><th>Deploy</th><?php if (!$prefixColumnsMissing): ?><th>Tabelprefixer</th><?php endif; ?><th></th></tr></thead>
+                    <tbody>
+                    <?php foreach ($projectNames as $pn): ?>
+                        <?php $pr = $rowByName($pn); $pst = $deployStatus[$pn] ?? null; ?>
+                        <tr>
+                            <td><a class="proj-link" href="?<?= h(http_build_query($pq($pn))) ?>#projekt"><strong><?= h($pn) ?></strong></a></td>
+                            <td><?= $pr !== null ? h((string)$pr['Beskrivelse']) : '' ?></td>
+                            <td style="white-space:nowrap">
+                                <span class="badge <?= in_array($pn, $websites, true) ? 'ok' : 'err' ?>">Web</span>
+                                <span class="badge <?= in_array($pn, $prodDirs, true) ? 'ok' : 'err' ?>">Prod</span>
+                            </td>
+                            <td>
+                                <?php if ($pr === null): ?>
+                                    <span class="muted">Ikke registreret</span>
+                                    <?php if (in_array($pn, $suggestions, true)): ?>
+                                        <form method="post" style="display:inline; margin:0 0 0 6px">
+                                            <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                            <input type="hidden" name="action" value="deploy_add">
+                                            <input type="hidden" name="projektnavn" value="<?= h($pn) ?>">
+                                            <button type="submit" class="secondary small">Registrér</button>
+                                        </form>
+                                    <?php endif; ?>
+                                <?php elseif ($pst !== null && $pst['error'] !== ''): ?>
+                                    <span class="badge err"><?= h($pst['error']) ?></span>
+                                <?php elseif ($pst !== null && $pst['changes']): ?>
+                                    <a href="?<?= h(http_build_query($pq($pn, 'deploy'))) ?>#projekt"><span class="badge warn"><?= count($pst['changes']) ?> <?= count($pst['changes']) === 1 ? 'fil' : 'filer' ?> afviger</span></a>
+                                <?php else: ?>
+                                    <span class="badge ok">Prod er opdateret</span>
+                                <?php endif; ?>
+                            </td>
+                            <?php if (!$prefixColumnsMissing): ?>
+                                <td class="prefixes">
+                                    <?php if ($pr !== null): ?>
+                                        <?php foreach (['Test' => 'PrefixTest', 'Prod' => 'PrefixProd', 'Claude' => 'PrefixClaude'] as $label => $column): ?>
+                                            <div><span class="muted"><?= $label ?>:</span> <?= $pr[$column] !== '' ? '<code>' . h($pr[$column]) . '</code>' : '<span class="muted">–</span>' ?></div>
+                                        <?php endforeach; ?>
+                                    <?php endif; ?>
+                                </td>
+                            <?php endif; ?>
+                            <td><a class="button secondary small" href="?<?= h(http_build_query($pq($pn))) ?>#projekt">Åbn</a></td>
+                        </tr>
+                    <?php endforeach; ?>
+                    </tbody>
+                </table>
+            <?php else: ?>
+                <p class="muted">Der er ingen projekter endnu.</p>
+            <?php endif; ?>
+        <?php endif; ?>
+    </section>
+
+    <?php if ($projectName !== ''): ?>
+    <?php
+    $pTestUrl = in_array($projectName, $websites, true) ? rtrim($webUrl, '/') . '/' . rawurlencode($projectName) . '/' : null;
+    $pProdUrl = in_array($projectName, $prodDirs, true) ? $prodUrl . '/' . rawurlencode($projectName) . '/' : null;
+    $pStatus = $deployStatus[$projectName] ?? null;
+    $tabUrl = static fn(string $tab): string => '?' . http_build_query($pq($projectName, $tab)) . '#projekt';
+    $notRegistered = static function () use ($projectName, $suggestions, $csrfToken, $deployAvailable): void { ?>
+        <p class="muted">Projektet er ikke registreret i Deploy-tabellen, så denne opgave kan ikke bruges endnu.</p>
+        <?php if ($deployAvailable && in_array($projectName, $suggestions, true)): ?>
+            <form method="post">
+                <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                <input type="hidden" name="action" value="deploy_add">
+                <input type="hidden" name="projektnavn" value="<?= h($projectName) ?>">
+                <button type="submit">Registrér <?= h($projectName) ?></button>
+            </form>
+        <?php else: ?>
+            <p class="muted">Det kan registreres, når det findes i både Web og Prod.</p>
+        <?php endif; ?>
+    <?php };
+    ?>
+    <section class="card project" id="projekt">
+        <div class="proj-head">
+            <div>
+                <h2 style="margin:0"><?= h($projectName) ?></h2>
+                <p class="muted" style="margin:2px 0 0"><?= $projectRow !== null ? (h((string)$projectRow['Beskrivelse']) ?: 'Ingen beskrivelse') : 'Ikke registreret til deploy' ?></p>
+            </div>
+            <div class="env-links">
+                <?php if ($pTestUrl !== null): ?><a class="env test" href="<?= h($pTestUrl) ?>" target="_blank" rel="noopener">Test</a><?php else: ?><span class="env none">Test</span><?php endif; ?>
+                <?php if ($pProdUrl !== null): ?><a class="env prod" href="<?= h($pProdUrl) ?>" target="_blank" rel="noopener">Prod</a><?php else: ?><span class="env none">Prod</span><?php endif; ?>
+                <?php if ($githubConfigured): ?>
+                    <a class="env gh" href="https://github.com/<?= h(rawurlencode($githubSettings['owner'])) ?>/<?= h(rawurlencode($projectName)) ?>" target="_blank" rel="noopener">GitHub</a>
+                <?php endif; ?>
+            </div>
+        </div>
+
+        <nav class="tabs">
+            <?php foreach ($projectTabs as $tabKey => $tabLabel): ?>
+                <?php
+                $tabBadge = '';
+                if ($tabKey === 'deploy' && $pStatus !== null && $pStatus['error'] === '' && $pStatus['changes']) {
+                    $tabBadge = (string)count($pStatus['changes']);
+                } elseif ($tabKey === 'config' && $cfgCompare !== null && $cfgCompare['diffCount'] > 0) {
+                    $tabBadge = (string)$cfgCompare['diffCount'];
+                }
+                ?>
+                <a class="tab <?= $tabKey === $projectTab ? 'active' : '' ?>" href="<?= h($tabUrl($tabKey)) ?>">
+                    <?= h($tabLabel) ?><?php if ($tabBadge !== ''): ?> <span class="count"><?= h($tabBadge) ?></span><?php endif; ?>
+                </a>
+            <?php endforeach; ?>
+        </nav>
+
+        <div class="tab-body">
+        <?php if ($projectTab === 'oversigt'): ?>
+            <div class="tiles">
+                <a class="tile" href="<?= h($tabUrl('deploy')) ?>">
+                    <strong>Deploy</strong>
+                    <?php if ($pStatus === null): ?>
+                        <span class="muted">Ikke registreret</span>
+                    <?php elseif ($pStatus['error'] !== ''): ?>
+                        <span class="badge err"><?= h($pStatus['error']) ?></span>
+                    <?php elseif ($pStatus['changes']): ?>
+                        <span class="badge warn"><?= count($pStatus['changes']) ?> <?= count($pStatus['changes']) === 1 ? 'fil' : 'filer' ?> afviger fra prod</span>
+                    <?php else: ?>
+                        <span class="badge ok">Prod er opdateret</span>
+                    <?php endif; ?>
+                </a>
+                <a class="tile" href="<?= h($tabUrl('config')) ?>">
+                    <strong>config.php</strong>
+                    <?php if ($cfgCompare === null || !$cfgCompare['envOk']['test'] || !$cfgCompare['envOk']['prod']): ?>
+                        <span class="badge err">Kan ikke sammenlignes</span>
+                    <?php elseif ($cfgCompare['diffCount'] > 0): ?>
+                        <span class="badge warn"><?= $cfgCompare['diffCount'] ?> <?= $cfgCompare['diffCount'] === 1 ? 'forskel' : 'forskelle' ?> mellem test og prod</span>
+                    <?php else: ?>
+                        <span class="badge ok">Test og prod stemmer overens</span>
+                    <?php endif; ?>
+                </a>
+                <a class="tile" href="<?= h($tabUrl('db')) ?>">
+                    <strong>Database</strong>
+                    <?php if ($projectRow === null || $prefixColumnsMissing): ?>
+                        <span class="muted">–</span>
+                    <?php else: ?>
+                        <span class="muted">
+                            Test: <?= $projectRow['PrefixTest'] !== '' ? '<code>' . h($projectRow['PrefixTest']) . '</code>' : '–' ?>
+                            · Prod: <?= $projectRow['PrefixProd'] !== '' ? '<code>' . h($projectRow['PrefixProd']) . '</code>' : '–' ?>
+                            · Claude: <?= $projectRow['PrefixClaude'] !== '' ? '<code>' . h($projectRow['PrefixClaude']) . '</code>' : '–' ?>
+                        </span>
+                    <?php endif; ?>
+                </a>
+                <a class="tile" href="<?= h($tabUrl('claude')) ?>">
+                    <strong>Tabeller til Claude</strong>
+                    <span class="muted">Udtræk tabelstrukturer til Claude</span>
+                </a>
+            </div>
+
+        <?php elseif ($projectTab === 'deploy'): ?>
+            <?php if ($projectRow === null): ?>
+                <?php $notRegistered(); ?>
+            <?php else: ?>
+                <p class="muted">Test: <?= h($webRoot . DIRECTORY_SEPARATOR . $projectName) ?><br>Prod: <?= h($prodRoot . DIRECTORY_SEPARATOR . $projectName) ?></p>
+                <?php if ($pStatus === null): ?>
+                <?php elseif ($pStatus['error'] !== ''): ?>
+                    <div class="error"><?= h($pStatus['error']) ?></div>
+                <?php elseif (!$pStatus['changes']): ?>
+                    <p><span class="badge ok">Prod er opdateret</span> – der er ingen forskelle mellem test og prod.</p>
+                <?php else: ?>
+                    <?php $count = count($pStatus['changes']); ?>
+                    <p><strong><?= $count ?> <?= $count === 1 ? 'fil afviger' : 'filer afviger' ?> fra prod:</strong></p>
+                    <ul class="file-list">
+                        <?php foreach (array_slice($pStatus['changes'], 0, 300, true) as $rel => $kind): ?>
+                            <li><?= h($rel) ?> <span class="muted">(<?= h($kind) ?>)</span></li>
+                        <?php endforeach; ?>
+                        <?php if ($count > 300): ?><li class="muted">… og <?= $count - 300 ?> mere</li><?php endif; ?>
+                    </ul>
+                    <form method="post" onsubmit="return confirm(<?= h(json_encode("Deploy {$projectName} til produktion?\n{$count} filer kopieres fra test til prod.", JSON_UNESCAPED_UNICODE)) ?>);">
+                        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                        <input type="hidden" name="action" value="deploy_run">
+                        <input type="hidden" name="tilbage" value="projekt">
+                        <input type="hidden" name="id" value="<?= (int)$projectRow['ID'] ?>">
+                        <div class="actions"><button type="submit">Deploy <?= $count ?> <?= $count === 1 ? 'fil' : 'filer' ?> til prod</button></div>
+                    </form>
+                <?php endif; ?>
+
+                <h3 id="udelad" style="margin-top:26px">Udeladelser</h3>
+                <form method="post">
+                    <p class="muted">
+                        Markér filer og foldere, der ikke skal kopieres til produktion. En markeret folder udelader alt indhold.
+                        <?= h(implode(' og ', DEPLOY_FORCED_FILES)) ?> i projektets rod er altid udeladt.
+                    </p>
+                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                    <input type="hidden" name="action" value="deploy_save_excludes">
+                    <input type="hidden" name="id" value="<?= (int)$projectRow['ID'] ?>">
+
+                    <?php if ($editMissing['files'] || $editMissing['folders']): ?>
+                        <p><strong>Gemte udeladelser der ikke findes i test lige nu</strong></p>
+                        <div class="tree" style="max-height:160px; margin-bottom:14px">
+                            <?php foreach ($editMissing['folders'] as $d): ?>
+                                <label><input type="checkbox" name="folders[]" value="<?= h($d) ?>" checked> <span class="folder"><?= h($d) ?>/</span></label>
+                            <?php endforeach; ?>
+                            <?php foreach ($editMissing['files'] as $f): ?>
+                                <label><input type="checkbox" name="files[]" value="<?= h($f) ?>" checked> <span><?= h($f) ?></span></label>
+                            <?php endforeach; ?>
+                        </div>
+                    <?php endif; ?>
+
+                    <?php if ($editTree): ?>
+                        <div class="tree" id="tree">
+                            <?php foreach ($editTree as $node): ?>
+                                <?php
+                                $forced = !$node['dir'] && in_array($node['rel'], DEPLOY_FORCED_FILES, true);
+                                $checked = $node['dir'] ? in_array($node['rel'], $editFolders, true) : in_array($node['rel'], $editFiles, true);
+                                ?>
+                                <label style="padding-left:<?= 10 + $node['depth'] * 20 ?>px" data-path="<?= h($node['rel']) ?>" data-dir="<?= $node['dir'] ? '1' : '0' ?>">
+                                    <input type="checkbox"
+                                           name="<?= $node['dir'] ? 'folders[]' : 'files[]' ?>"
+                                           value="<?= h($node['rel']) ?>"
+                                        <?= $checked || $forced ? 'checked' : '' ?>
+                                        <?= $forced ? 'disabled title="Altid udeladt"' : '' ?>>
+                                    <span class="<?= $node['dir'] ? 'folder' : '' ?>"><?= h($node['name']) ?><?= $node['dir'] ? '/' : '' ?></span>
+                                </label>
+                            <?php endforeach; ?>
+                        </div>
+                        <?php if ($editTruncated): ?>
+                            <p class="muted">Listen er afkortet ved <?= $treeLimit ?> poster.</p>
+                        <?php endif; ?>
+                    <?php else: ?>
+                        <p class="muted">Projektmappen i Web er tom eller findes ikke.</p>
+                    <?php endif; ?>
+
+                    <div class="actions"><button type="submit">Gem udeladelser</button></div>
+                </form>
+            <?php endif; ?>
+
+        <?php elseif ($projectTab === 'config'): ?>
+            <?php $cc = $cfgCompare; ?>
+            <div id="config-editor"></div>
+            <?php if ($cfgEdit !== null): ?>
+                <div class="sql-preview" id="cfg-preview" data-scroll>
+                    <?php if ($cfgEdit['error'] !== ''): ?>
+                        <div class="error" style="margin:0"><?= h($cfgEdit['error']) ?></div>
+                        <div class="actions" style="margin-bottom:0"><a class="button secondary" href="<?= h($tabUrl('config')) ?>">Luk</a></div>
+                    <?php else: ?>
+                        <p style="margin-top:0"><strong><?= h($cfgEdit['title']) ?></strong></p>
+                        <?php foreach ($cfgEdit['notes'] as $note): ?><p class="muted"><?= h($note) ?></p><?php endforeach; ?>
+                        <?php foreach ($cfgEdit['files'] as $file): ?>
+                            <p class="muted" style="margin:10px 0 4px"><?= h($file['label']) ?>:</p>
+                            <div class="codediff">
+                                <?php foreach ($file['diff'] as [$sign, $lineNo, $text]): ?>
+                                    <div class="<?= $sign === '+' ? 'add' : ($sign === '-' ? 'del' : 'ctx') ?>"><span class="ln"><?= (int)$lineNo ?></span><span class="sign"><?= h($sign) ?></span><?= h($text) ?></div>
+                                <?php endforeach; ?>
+                            </div>
+                        <?php endforeach; ?>
+                        <?php if ($cfgEdit['secret']): ?><p class="muted">Hemmelige værdier er skjult med ••••••.</p><?php endif; ?>
+                        <p class="muted">Der gemmes en sikkerhedskopi af <?= count($cfgEdit['files']) === 1 ? 'filen' : 'filerne' ?> i admin/config-backup før ændringen.</p>
+                        <form method="post" class="actions" style="margin-bottom:0">
+                            <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                            <input type="hidden" name="action" value="cfgedit_apply">
+                            <input type="hidden" name="projekt" value="<?= h($projectName) ?>">
+                            <?php foreach ($cfgEdit['params'] as $pk => $pv): ?>
+                                <?php foreach ((array)$pv as $one): ?>
+                                    <input type="hidden" name="<?= h(is_array($pv) ? $pk . '[]' : $pk) ?>" value="<?= h((string)$one) ?>">
+                                <?php endforeach; ?>
+                            <?php endforeach; ?>
+                            <input type="hidden" name="fingerprint" value="<?= h($cfgEdit['fingerprint']) ?>">
+                            <button type="submit">Gem ændringen</button>
+                            <a class="button secondary" href="<?= h($tabUrl('config')) ?>">Fortryd</a>
+                        </form>
+                    <?php endif; ?>
+                </div>
+            <?php endif; ?>
+
+            <?php foreach (['test', 'prod'] as $env): ?>
+                <?php $c = $cc['configs'][$env]; ?>
+                <?php if (!$c['exists']): ?>
+                    <p class="muted"><?= h($c['label']) ?> findes ikke.</p>
+                <?php elseif ($c['error'] !== ''): ?>
+                    <div class="error"><?= h($c['label']) ?>: <?= h($c['error']) ?></div>
+                <?php endif; ?>
+            <?php endforeach; ?>
+
+            <?php if ($cc['groups']): ?>
+                <div class="cfg-toolbar">
+                    <span>
+                        <?php if ($cc['envOk']['test'] && $cc['envOk']['prod']): ?>
+                            <?= $cc['diffCount'] > 0
+                                ? '<span class="badge warn">' . $cc['diffCount'] . ' ' . ($cc['diffCount'] === 1 ? 'forskel' : 'forskelle') . '</span>'
+                                : '<span class="badge ok">Test og prod stemmer overens</span>' ?>
+                            <span class="muted">Tabeller der følger prefix-reglen (testkopi) tæller ikke som forskelle.</span>
+                        <?php endif; ?>
+                    </span>
+                    <label class="env-choice"><input type="checkbox" id="onlyDiff"> Vis kun forskelle</label>
+                </div>
+                <table class="list cfg-table" id="cfgTable">
+                    <thead><tr><th style="width:22%">Definition</th><th>Test – Web</th><th class="arrows"></th><th>Prod</th></tr></thead>
+                    <tbody>
+                    <?php foreach ($cc['groups'] as $groupName => $rows): ?>
+                        <tr class="group"><th colspan="4"><?= $groupName === '' ? '<span class="muted">Øverste niveau</span>' : h($groupName) ?></th></tr>
+                        <?php foreach ($rows as $r): ?>
+                            <?php
+                            $isDiff = in_array($r['status'], ['forskel', 'kun_test', 'kun_prod'], true);
+                            $keyLabel = cfg_path_label(count($r['path']) > 1 ? array_slice($r['path'], 1) : $r['path']);
+                            $pathJson = cfg_path_key($r['path']);
+                            $isTableRow = count($r['path']) === 2 && $r['path'][0] === 'tables';
+                            ?>
+                            <tr class="<?= $isDiff ? 'diff' : 'same' ?>">
+                                <td><strong><?= h($keyLabel) ?></strong>
+                                    <?php if ($r['status'] === 'forskel'): ?><br><span class="badge warn">forskellig</span><?php endif; ?>
+                                </td>
+                                <?php foreach (['test', 'prod'] as $env): ?>
+                                    <?php $leaf = $r[$env]; ?>
+                                    <?php if ($env === 'prod'): ?>
+                                        <td class="arrows">
+                                            <?php if ($r['status'] !== 'ens' && $r['status'] !== 'ukendt' && $r['status'] !== 'regel'): ?>
+                                                <?php foreach (['prod' => '←', 'test' => '→'] as $from => $arrow): ?>
+                                                    <?php if ($r[$from] === null) { continue; } ?>
+                                                    <?php if ($from === 'prod' && $r['test'] === null && $isTableRow && $dbRow !== null && is_string($r['prod']['value']) && isset($dbTableSet[$r['prod']['value']])) { continue; } ?>
+                                                    <form method="post">
+                                                        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                                        <input type="hidden" name="action" value="cfgedit_preview">
+                                                        <input type="hidden" name="projekt" value="<?= h($projectName) ?>">
+                                                        <input type="hidden" name="op" value="copy">
+                                                        <input type="hidden" name="fra" value="<?= $from ?>">
+                                                        <input type="hidden" name="path" value="<?= h($pathJson) ?>">
+                                                        <button type="submit" class="secondary small" title="Kopiér <?= $from === 'prod' ? 'prods værdi til test' : 'tests værdi til prod' ?>"><?= $from === 'prod' ? '← til test' : 'til prod →' ?></button>
+                                                    </form>
+                                                <?php endforeach; ?>
+                                            <?php endif; ?>
+                                        </td>
+                                    <?php endif; ?>
+                                    <td class="val">
+                                        <?php if (!$cc['envOk'][$env]): ?>
+                                            <span class="muted">–</span>
+                                        <?php elseif ($leaf === null): ?>
+                                            <span class="badge err">mangler</span>
+                                            <?php if ($env === 'test' && $isTableRow && $dbRow !== null && is_string($r['prod']['value'] ?? null) && isset($dbTableSet[$r['prod']['value']])): ?>
+                                                <form method="post" class="fix-test">
+                                                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                                    <input type="hidden" name="action" value="deploy_cfgtable_preview">
+                                                    <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
+                                                    <input type="hidden" name="cfg_scope" value="test">
+                                                    <input type="hidden" name="cfg_synonym" value="<?= h($r['path'][1]) ?>">
+                                                    <input type="hidden" name="cfg_table" value="<?= h($r['prod']['value']) ?>">
+                                                    <label class="env-choice"><input type="radio" name="cfg_mode" value="same" checked> Samme tabel</label>
+                                                    <label class="env-choice"><input type="radio" name="cfg_mode" value="copy" <?= $dbRow['PrefixTest'] === '' ? 'disabled' : '' ?>> Testkopi</label>
+                                                    <button type="submit" class="secondary small">Tilføj til test</button>
+                                                </form>
+                                            <?php endif; ?>
+                                        <?php else: ?>
+                                            <?php if ($r['secret']): ?>
+                                                <span class="badge">skjult</span>
+                                            <?php else: ?>
+                                                <code class="v"><?= h(strlen($leaf['src']) > 300 ? substr($leaf['src'], 0, 300) . ' …' : $leaf['src']) ?></code>
+                                            <?php endif; ?>
+                                            <?php if ($isTableRow && $dbRow !== null && is_string($leaf['value']) && !isset($dbTableSet[$leaf['value']])): ?>
+                                                <span class="badge err">findes ikke i databasen</span>
+                                            <?php endif; ?>
+                                            <?php if ($env === 'test' && $r['note'] !== ''): ?>
+                                                <span class="badge <?= $r['note'] === 'testkopi' ? 'ok' : 'warn' ?>"><?= h($r['note'] === 'testkopi' ? 'testkopi' : 'samme tabel som prod') ?></span>
+                                            <?php endif; ?>
+                                            <?php [$formType, $formValue] = cfg_leaf_form_value($leaf); if ($r['secret']) { $formType = 'tekst'; $formValue = ''; } ?>
+                                            <details class="cell-edit">
+                                                <summary>Ret</summary>
+                                                <form method="post" class="edit-form">
+                                                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                                    <input type="hidden" name="action" value="cfgedit_preview">
+                                                    <input type="hidden" name="projekt" value="<?= h($projectName) ?>">
+                                                    <input type="hidden" name="op" value="edit">
+                                                    <input type="hidden" name="miljo" value="<?= $env ?>">
+                                                    <input type="hidden" name="path" value="<?= h($pathJson) ?>">
+                                                    <select name="type" class="type-select">
+                                                        <?php foreach (['tekst' => 'Tekst', 'tal' => 'Tal', 'sand' => 'true', 'falsk' => 'false', 'null' => 'null', 'php' => 'PHP-udtryk'] as $tv => $tl): ?>
+                                                            <option value="<?= $tv ?>" <?= $formType === $tv ? 'selected' : '' ?>><?= $tl ?></option>
+                                                        <?php endforeach; ?>
+                                                    </select>
+                                                    <input type="<?= $r['secret'] ? 'password' : 'text' ?>" name="vaerdi" value="<?= h($formValue) ?>" autocomplete="off" <?= $r['secret'] ? 'placeholder="Ny værdi"' : '' ?>>
+                                                    <button type="submit" class="small">Vis ændring</button>
+                                                </form>
+                                                <form method="post">
+                                                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                                    <input type="hidden" name="action" value="cfgedit_preview">
+                                                    <input type="hidden" name="projekt" value="<?= h($projectName) ?>">
+                                                    <input type="hidden" name="op" value="delete">
+                                                    <input type="hidden" name="miljo" value="<?= $env ?>">
+                                                    <input type="hidden" name="path" value="<?= h($pathJson) ?>">
+                                                    <button type="submit" class="danger small">Slet i <?= $cfgEnvLabels[$env] ?></button>
+                                                </form>
+                                            </details>
+                                        <?php endif; ?>
+                                    </td>
+                                <?php endforeach; ?>
+                            </tr>
+                        <?php endforeach; ?>
+                    <?php endforeach; ?>
+                    </tbody>
+                </table>
+            <?php elseif ($cc['envOk']['test'] || $cc['envOk']['prod']): ?>
+                <p class="muted">Config-filerne har ingen definitioner endnu.</p>
+            <?php endif; ?>
+
+            <?php if ($cc['envOk']['test'] || $cc['envOk']['prod']): ?>
+                <h3 id="cfg-tilfoej" style="margin-top:26px">Tilføj ny definition</h3>
+                <form method="post" class="cfg-add">
+                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                    <input type="hidden" name="action" value="cfgedit_preview">
+                    <input type="hidden" name="projekt" value="<?= h($projectName) ?>">
+                    <input type="hidden" name="op" value="add">
+                    <div>
+                        <label for="cfgSti">Nøgle</label>
+                        <input type="text" id="cfgSti" name="sti" required list="cfgGroups" placeholder="Fx mail.emne" pattern="[A-Za-z0-9_\-]+(\.[A-Za-z0-9_\-]+)*"
+                               value="<?= h(($cfgEdit['params']['op'] ?? '') === 'add' ? (string)($cfgEdit['params']['sti'] ?? '') : '') ?>">
+                        <datalist id="cfgGroups">
+                            <?php foreach ($cc['groupPaths'] as $gp): ?><option value="<?= h($gp) ?>."></option><?php endforeach; ?>
+                        </datalist>
+                    </div>
+                    <div>
+                        <label for="cfgType">Type</label>
+                        <select id="cfgType" name="type" class="type-select">
+                            <?php foreach (['tekst' => 'Tekst', 'tal' => 'Tal', 'sand' => 'true', 'falsk' => 'false', 'null' => 'null', 'php' => 'PHP-udtryk'] as $tv => $tl): ?>
+                                <option value="<?= $tv ?>"><?= $tl ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="cfgVaerdi">Værdi</label>
+                        <input type="text" id="cfgVaerdi" name="vaerdi" autocomplete="off">
+                    </div>
+                    <div>
+                        <label>Tilføj i</label>
+                        <label class="env-choice"><input type="checkbox" name="miljoer[]" value="test" checked <?= $cc['envOk']['test'] ? '' : 'disabled' ?>> Test</label>
+                        <label class="env-choice"><input type="checkbox" name="miljoer[]" value="prod" checked <?= $cc['envOk']['prod'] ? '' : 'disabled' ?>> Prod</label>
+                    </div>
+                    <div><button type="submit" class="secondary">Vis ændring</button></div>
+                </form>
+                <p class="muted">Skriv nøglen med punktum mellem niveauerne, fx <code>mail.emne</code> eller <code>tables.kunder</code>. Mangler en gruppe, oprettes den. Alle ændringer vises, før de gemmes.</p>
+            <?php endif; ?>
+
+            <?php if ($dbRow !== null && $cfgView !== null && $cfgView['test']['exists'] && $cfgView['prod']['exists']): ?>
+                <h3 id="config-tabeller" style="margin-top:26px">Tilføj tabel fra databasen</h3>
+                <?php if (!$cfgView['candidates'] && $cfgPlan === null): ?>
+                    <p class="muted">Der er ingen <?= $dbRow['PrefixProd'] !== '' ? 'tabeller med prefixet ' . h($dbRow['PrefixProd']) : 'tabeller' ?>, som ikke allerede står i Prod/config.php.</p>
+                <?php else: ?>
+                    <form method="post" class="cfg-form">
+                        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                        <input type="hidden" name="action" value="deploy_cfgtable_preview">
+                        <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
+                        <div>
+                            <label for="cfg_table">Produktionstabel</label>
+                            <select id="cfg_table" name="cfg_table" required data-prod-prefix="<?= h($dbRow['PrefixProd']) ?>">
+                                <?php foreach ($cfgView['candidates'] as $t): ?>
+                                    <option value="<?= h($t) ?>" <?= $cfgInput['table'] === $t ? 'selected' : '' ?>><?= h($t) ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="cfg_synonym">Synonym (bruges i koden)</label>
+                            <input type="text" id="cfg_synonym" name="cfg_synonym" required maxlength="64" pattern="[A-Za-z_][A-Za-z0-9_]*" value="<?= h($cfgInput['synonym']) ?>">
+                        </div>
+                        <div>
+                            <label>Test skal pege på</label>
+                            <label class="env-choice"><input type="radio" name="cfg_mode" value="same" <?= $cfgInput['mode'] !== 'copy' ? 'checked' : '' ?>> Samme tabel</label>
+                            <label class="env-choice"><input type="radio" name="cfg_mode" value="copy" <?= $cfgInput['mode'] === 'copy' ? 'checked' : '' ?> <?= $dbRow['PrefixTest'] === '' ? 'disabled' : '' ?>>
+                                En testkopi<?= $dbRow['PrefixTest'] !== '' ? ' (' . h($dbRow['PrefixTest']) . '…)' : ' (kræver testprefix)' ?></label>
+                        </div>
+                        <div><button type="submit" class="secondary">Vis ændringer</button></div>
+                    </form>
+                <?php endif; ?>
+            <?php endif; ?>
+
+            <?php if ($cfgPlan !== null): ?>
+                <div class="sql-preview" data-scroll>
+                    <?php if ($cfgPlan['error'] !== ''): ?>
+                        <div class="error" style="margin:0"><?= h($cfgPlan['error']) ?></div>
+                    <?php else: ?>
+                        <p><strong>Disse ændringer udføres<?= $cfgPlan['scope'] === 'test' ? ' (synonymet ' . h($cfgPlan['synonym']) . ' tilføjes kun i test)' : '' ?>:</strong></p>
+                        <?php if ($cfgPlan['sql']): ?>
+                            <p class="muted">1. Testkopien <code><?= h($cfgPlan['testTable']) ?></code> oprettes med data fra <code><?= h($cfgPlan['table']) ?></code>:</p>
+                            <ol class="sql-list">
+                                <?php foreach ($cfgPlan['sql'] as $statement): ?>
+                                    <li><pre><?= h($statement) ?>;</pre></li>
+                                <?php endforeach; ?>
+                            </ol>
+                        <?php elseif ($cfgPlan['mode'] === 'copy'): ?>
+                            <p class="muted">Testkopien <code><?= h($cfgPlan['testTable']) ?></code> findes allerede og bruges uændret. Der udføres ingen SQL.</p>
+                        <?php endif; ?>
+                        <?php foreach ($cfgPlan['files'] as $file): ?>
+                            <p class="muted" style="margin:10px 0 4px"><?= h($file['label']) ?> får i <code>'tables'</code> linjen:</p>
+                            <ol class="sql-list" style="list-style:none; padding-left:0"><li><pre><?= h($file['line']) ?></pre></li></ol>
+                        <?php endforeach; ?>
+                        <p class="muted">Der gemmes en sikkerhedskopi af <?= count($cfgPlan['files']) === 1 ? 'config-filen' : 'begge config-filer' ?> i admin/config-backup.</p>
+                        <form method="post" onsubmit="return confirm(<?= h(json_encode("Tilføj {$cfgPlan['synonym']} til config.php i " . ($cfgPlan['scope'] === 'test' ? 'Web (test)' : 'Prod og Web') . ($cfgPlan['sql'] ? " og opret testkopien {$cfgPlan['testTable']}" : '') . '?', JSON_UNESCAPED_UNICODE)) ?>);">
+                            <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                            <input type="hidden" name="action" value="deploy_cfgtable_apply">
+                            <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
+                            <input type="hidden" name="cfg_table" value="<?= h($cfgPlan['table']) ?>">
+                            <input type="hidden" name="cfg_synonym" value="<?= h($cfgPlan['synonym']) ?>">
+                            <input type="hidden" name="cfg_mode" value="<?= h($cfgPlan['mode']) ?>">
+                            <input type="hidden" name="cfg_scope" value="<?= h($cfgPlan['scope']) ?>">
+                            <input type="hidden" name="fingerprint" value="<?= h($cfgPlan['fingerprint']) ?>">
+                            <div class="actions"><button type="submit" class="danger">Udfør ændringerne</button></div>
+                        </form>
+                    <?php endif; ?>
+                </div>
+            <?php endif; ?>
+
+        <?php elseif ($projectTab === 'db'): ?>
+            <?php if ($projectRow === null): ?>
+                <?php $notRegistered(); ?>
+            <?php elseif ($prefixColumnsMissing): ?>
+                <div class="error">Kolonnerne til tabelprefixer mangler i Deploy-tabellen. Kør denne SQL i databasen (fx i phpMyAdmin) og genindlæs siden:</div>
+                <ol class="sql-list"><li><pre><?= h($prefixAlterSql) ?></pre></li></ol>
+            <?php else: ?>
+                <?php if ($dbToolError !== ''): ?><div class="error"><?= h($dbToolError) ?></div><?php endif; ?>
+
+                <h3>Tabelprefixer</h3>
+                <form method="post" class="prefix-form">
+                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                    <input type="hidden" name="action" value="deploy_save_prefixes">
+                    <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
+                    <div>
+                        <label for="prefix_test">Testprefix</label>
+                        <input type="text" id="prefix_test" name="prefix_test" value="<?= h($dbRow['PrefixTest']) ?>" maxlength="64" pattern="[A-Za-z0-9_]*" placeholder="Fx test_hnp_">
+                    </div>
+                    <div>
+                        <label for="prefix_prod">Produktionsprefix</label>
+                        <input type="text" id="prefix_prod" name="prefix_prod" value="<?= h($dbRow['PrefixProd']) ?>" maxlength="64" pattern="[A-Za-z0-9_]*" placeholder="Fx hnp_">
+                    </div>
+                    <div>
+                        <label for="prefix_claude">Claudes prefix (fjernes)</label>
+                        <input type="text" id="prefix_claude" name="prefix_claude" value="<?= h($dbRow['PrefixClaude']) ?>" maxlength="64" pattern="[A-Za-z0-9_]*" placeholder="Fx tbl_">
+                    </div>
+                    <div><button type="submit">Gem prefixer</button></div>
+                </form>
+                <p class="muted">Tabellerne i config.php redigeres under <a href="<?= h($tabUrl('config')) ?>">config.php</a>.</p>
+
+                <h3 style="margin-top:26px">SQL fra Claude → produktion</h3>
+                <?php if ($dbRow['PrefixClaude'] === '' || $dbRow['PrefixProd'] === ''): ?>
+                    <p class="muted">Udfyld Claudes prefix og produktionsprefix ovenfor for at bruge denne funktion.</p>
+                <?php else: ?>
+                    <p class="muted">
+                        Tabelnavne der starter med <code><?= h($dbRow['PrefixClaude']) ?></code> får i stedet prefixet <code><?= h($dbRow['PrefixProd']) ?></code>.
+                        Kun tabelnavne ændres – kolonner, aliaser, tekst i anførselstegn og kommentarer ændres ikke.
+                        Intet udføres, før du har set resultatet og trykket på knappen.
+                    </p>
+                    <form method="post">
+                        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                        <input type="hidden" name="action" value="deploy_sql_preview">
+                        <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
+                        <textarea name="claude_sql" class="sql-input" spellcheck="false" placeholder="Indsæt SQL-koden fra Claude her"><?= h($sqlInput) ?></textarea>
+                        <div class="actions"><button type="submit" class="secondary">Vis SQL til produktion</button></div>
+                    </form>
+
+                    <?php if ($sqlPreview !== null): ?>
+                        <?php $statementCount = count($sqlPreview['statements']); ?>
+                        <div class="sql-preview" data-scroll>
+                            <p><strong>Denne SQL udføres på databasen (<?= $statementCount ?> <?= $statementCount === 1 ? 'sætning' : 'sætninger' ?>):</strong></p>
+                            <?php if ($sqlPreview['tables']): ?>
+                                <p class="muted">Tabeller efter omdøbning:
+                                    <?php foreach ($sqlPreview['tables'] as $t): ?>
+                                        <span class="badge <?= isset($dbTableSet[$t]) ? 'warn' : 'ok' ?>"><?= h($t) ?> – <?= isset($dbTableSet[$t]) ? 'findes' : 'ny' ?></span>
+                                    <?php endforeach; ?>
+                                </p>
+                            <?php else: ?>
+                                <div class="error">Der blev ikke fundet nogen tabelnavne, der starter med <?= h($dbRow['PrefixClaude']) ?>. Tjek Claudes prefix.</div>
+                            <?php endif; ?>
+                            <?php if ($sqlPreview['untouched']): ?>
+                                <p class="muted">Ikke ændret (kolonner og aliaser med prefixet):
+                                    <?php foreach ($sqlPreview['untouched'] as $name): ?>
+                                        <code><?= h($name) ?></code>
+                                    <?php endforeach; ?>
+                                </p>
+                            <?php endif; ?>
+                            <ol class="sql-list">
+                                <?php foreach ($sqlPreview['statements'] as $statement): ?>
+                                    <li><pre><?= h($statement) ?>;</pre></li>
+                                <?php endforeach; ?>
+                            </ol>
+                            <?php if ($statementCount > 0): ?>
+                                <form method="post" onsubmit="return confirm(<?= h(json_encode("Udfør {$statementCount} SQL-sætninger på databasen?\nÆndringer af tabeller kan ikke rulles tilbage.", JSON_UNESCAPED_UNICODE)) ?>);">
+                                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                    <input type="hidden" name="action" value="deploy_sql_execute">
+                                    <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
+                                    <input type="hidden" name="claude_sql" value="<?= h($sqlInput) ?>">
+                                    <input type="hidden" name="fingerprint" value="<?= h($sqlPreview['fingerprint']) ?>">
+                                    <div class="actions"><button type="submit" class="danger">Udfør <?= $statementCount ?> <?= $statementCount === 1 ? 'sætning' : 'sætninger' ?> på databasen</button></div>
+                                </form>
+                            <?php endif; ?>
+                        </div>
+                    <?php endif; ?>
+                <?php endif; ?>
+
+                <h3 style="margin-top:26px">Kopiér produktion → test</h3>
+                <?php if ($copyPlan === null): ?>
+                    <p class="muted">Udfyld test- og produktionsprefix ovenfor for at bruge denne funktion.</p>
+                <?php elseif ($copyPlan['error'] !== ''): ?>
+                    <p class="muted"><?= h($copyPlan['error']) ?></p>
+                <?php elseif (!$copyPlan['pairs']): ?>
+                    <p class="muted">Der er ingen tabeller, der starter med <?= h($dbRow['PrefixProd']) ?>.</p>
+                <?php else: ?>
+                    <details class="inline">
+                        <summary><?= count($copyPlan['pairs']) ?> produktionstabeller kan kopieres til test – vis plan</summary>
+                        <p class="muted">
+                            Alle tabeller med prefixet <code><?= h($dbRow['PrefixProd']) ?></code> kopieres fuldstændigt (struktur og data) til tabeller med prefixet <code><?= h($dbRow['PrefixTest']) ?></code>.
+                            Eksisterende testtabeller slettes først. Testtabeller uden en tilsvarende produktionstabel røres ikke.
+                            <code>CREATE TABLE … LIKE</code> kopierer kolonner og indeks, men ikke fremmednøgler og triggere.
+                        </p>
+                        <table class="list">
+                            <thead><tr><th>Produktionstabel</th><th>Testtabel</th><th></th></tr></thead>
+                            <tbody>
+                            <?php foreach ($copyPlan['pairs'] as [$prod, $test, $testExists]): ?>
+                                <tr>
+                                    <td class="paths"><?= h($prod) ?></td>
+                                    <td class="paths"><?= h($test) ?></td>
+                                    <td><span class="badge <?= $testExists ? 'warn' : 'ok' ?>"><?= $testExists ? 'slettes og genskabes' : 'oprettes' ?></span></td>
+                                </tr>
+                            <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                        <?php if ($copyPlan['skipped']): ?>
+                            <p class="muted">Springes over: <?= h(implode('; ', $copyPlan['skipped'])) ?></p>
+                        <?php endif; ?>
+                        <p style="margin-top:14px"><strong>Denne SQL udføres (<?= count($copyPlan['statements']) ?> sætninger):</strong></p>
+                        <ol class="sql-list">
+                            <?php foreach ($copyPlan['statements'] as $statement): ?>
+                                <li><pre><?= h($statement) ?>;</pre></li>
+                            <?php endforeach; ?>
+                        </ol>
+                        <form method="post" onsubmit="return confirm(<?= h(json_encode('Slet ' . count(array_filter($copyPlan['pairs'], static fn($p) => $p[2])) . ' testtabeller og kopiér ' . count($copyPlan['pairs']) . " produktionstabeller til test?\nData i testtabellerne går tabt.", JSON_UNESCAPED_UNICODE)) ?>);">
+                            <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                            <input type="hidden" name="action" value="deploy_copy_prod_test">
+                            <input type="hidden" name="id" value="<?= (int)$dbRow['ID'] ?>">
+                            <input type="hidden" name="fingerprint" value="<?= h(sql_fingerprint($copyPlan['statements'])) ?>">
+                            <div class="actions"><button type="submit" class="danger">Kopiér <?= count($copyPlan['pairs']) ?> produktionstabeller til test</button></div>
+                        </form>
+                    </details>
+                <?php endif; ?>
+            <?php endif; ?>
+
+        <?php elseif ($projectTab === 'claude'): ?>
+            <?= $mysqlHtml ?>
+
+        <?php elseif ($projectTab === 'indstillinger'): ?>
+            <?php if ($projectRow !== null): ?>
+                <h3>Beskrivelse</h3>
+                <form method="post" class="add-form" style="grid-template-columns:minmax(180px,1fr) auto; margin-top:6px">
+                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                    <input type="hidden" name="action" value="deploy_save_description">
+                    <input type="hidden" name="id" value="<?= (int)$projectRow['ID'] ?>">
+                    <div><input type="text" name="beskrivelse" maxlength="1000" value="<?= h((string)$projectRow['Beskrivelse']) ?>" style="max-width:none" aria-label="Beskrivelse"></div>
+                    <div><button type="submit">Gem</button></div>
+                </form>
+
+                <h3 style="margin-top:26px">Deploy-listen</h3>
+                <form method="post" onsubmit="return confirm(<?= h(json_encode("Fjern {$projectName} fra deploy-listen?\nDer slettes ingen filer.", JSON_UNESCAPED_UNICODE)) ?>);">
+                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                    <input type="hidden" name="action" value="deploy_remove">
+                    <input type="hidden" name="id" value="<?= (int)$projectRow['ID'] ?>">
+                    <p class="muted">Projektet er registreret. Fjernes det, forsvinder udeladelser og prefixer, men ingen filer slettes.</p>
+                    <button type="submit" class="danger small">Fjern fra deploy-listen</button>
+                </form>
+            <?php else: ?>
+                <h3>Deploy-listen</h3>
+                <?php $notRegistered(); ?>
+            <?php endif; ?>
+
+            <h3 id="slet" style="margin-top:26px">Slet projekt</h3>
+            <?php if (is_array($deletePending) && (string)$deletePending['name'] === $projectName): ?>
+                <div class="error" style="white-space:normal">
+                    Sletning af <strong><?= h((string)$deletePending['name']) ?></strong>
+                    fra <?= h(implode(' og ', (array)($deletePending['labels'] ?? $deletePending['envs']))) ?>
+                    venter på bekræftelse. Koden er sendt til <?= h((string)$deletePending['to']) ?>
+                    og udløber kl. <?= h(date('H:i', (int)$deletePending['expires'])) ?>.
+                    Alt slettes permanent<?= !empty($deletePending['github']) ? ', også repository\'et på GitHub med hele dets historik' : '' ?>.
+                </div>
+                <div class="actions">
+                    <form method="post" style="display:flex; gap:9px; margin:0">
+                        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                        <input type="hidden" name="action" value="project_delete_confirm">
+                        <input type="text" name="kode" required inputmode="numeric" pattern="\d{4}" maxlength="4"
+                               autocomplete="one-time-code" placeholder="4-cifret kode" style="max-width:150px" autofocus>
+                        <button type="submit" class="danger">Slet permanent</button>
+                    </form>
+                    <form method="post" style="margin:0">
+                        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                        <input type="hidden" name="action" value="project_delete_cancel">
+                        <button type="submit" class="secondary">Annullér</button>
+                    </form>
+                </div>
+            <?php elseif (is_array($deletePending)): ?>
+                <p class="muted">En anden sletning (<?= h((string)$deletePending['name']) ?>) venter allerede på en kode.</p>
+            <?php elseif (in_array($projectName, $allSites, true) || $githubConfigured): ?>
+                <form method="post">
+                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                    <input type="hidden" name="action" value="project_delete_request">
+                    <input type="hidden" name="slet_navn" value="<?= h($projectName) ?>">
+                    <div class="actions" style="margin:6px 0 10px">
+                        <span>Slet fra:</span>
+                        <label class="table-option" style="padding:0"><input type="checkbox" name="miljoer[]" value="web" <?= in_array($projectName, $websites, true) ? 'checked' : 'disabled' ?>> Web (test)</label>
+                        <label class="table-option" style="padding:0"><input type="checkbox" name="miljoer[]" value="prod" <?= in_array($projectName, $prodDirs, true) ? 'checked' : 'disabled' ?>> Prod</label>
+                        <?php if ($githubConfigured): ?>
+                            <label class="table-option" style="padding:0"><input type="checkbox" name="slet_github" value="1"> GitHub-repository</label>
+                        <?php endif; ?>
+                        <button type="submit" class="danger">Send kode på mail</button>
+                    </div>
+                </form>
+                <p class="muted">Der sendes en 4-cifret kode til mailadressen i config.php. Der slettes først noget, når koden er indtastet. Projektet fjernes også fra deploy-listen.<?php if ($githubConfigured): ?> Afkrydses GitHub-repository, slettes <?= h($githubSettings['owner']) ?>/<?= h($projectName) ?> permanent på GitHub.<?php endif; ?></p>
+            <?php endif; ?>
+        <?php endif; ?>
+        </div>
+    </section>
+    <?php endif; ?>
+
+    <details class="card" id="nyt-projekt" <?= isset($_GET['ny']) ? 'open' : '' ?>>
+        <summary><h2>Nyt projekt</h2></summary>
+        <p class="muted">
+            Kopierer skabelonen <?= h($templateDir) ?><?= is_dir($templateDir) ? '' : ' (findes ikke!)' ?>
+            til både Web/&lt;navn&gt; og Prod/&lt;navn&gt;. <?= h(implode(' og ', PROJECT_COPY_SKIP)) ?> kopieres ikke.
+        </p>
+        <form method="post" class="add-form" style="margin-top:8px">
+            <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+            <input type="hidden" name="action" value="project_create">
+            <div>
+                <label for="nyt_navn">Projektnavn</label>
+                <input type="text" id="nyt_navn" name="nyt_navn" required maxlength="64"
+                       pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}" title="Bogstaver (a-z), tal, - og _" placeholder="Fx MitNyeSite">
+            </div>
+            <div>
+                <label for="ny_beskrivelse">Beskrivelse</label>
+                <input type="text" id="ny_beskrivelse" name="beskrivelse" maxlength="1000">
+            </div>
+            <div><button type="submit">Opret projekt</button></div>
+            <?php if ($deployAvailable): ?>
+                <label class="table-option" style="padding:0; grid-column:1 / -1">
+                    <input type="checkbox" name="registrer" value="1" checked>
+                    <span>Registrér også projektet til deploy</span>
+                </label>
+            <?php endif; ?>
+            <?php if ($githubConfigured): ?>
+                <div style="grid-column:1 / -1; display:flex; flex-wrap:wrap; gap:4px 22px">
+                    <label class="table-option" style="padding:0">
+                        <input type="checkbox" name="github" value="1" checked>
+                        <span>Opret også GitHub-repository <?= h($githubSettings['owner']) ?>/&lt;navn&gt; fra <?= h($githubSettings['template']) ?></span>
+                    </label>
+                    <label class="table-option" style="padding:0">
+                        <input type="checkbox" name="github_privat" value="1" <?= $githubPrivateDefault ? 'checked' : '' ?>>
+                        <span>Privat repository</span>
+                    </label>
+                </div>
+            <?php else: ?>
+                <p class="muted" style="grid-column:1 / -1; margin:0">GitHub er ikke sat op i config.php – der oprettes kun mapper på webhotellet.</p>
+            <?php endif; ?>
+        </form>
+    </details>
+
+    <?php if ($projectName === ''): ?>
+    <details class="card" id="mysql" <?= ($output !== '' || $errorMessage !== '') ? 'open' : '' ?>>
+        <summary><h2>MySQL – vælg tabeller til Claude</h2></summary>
+        <?= $mysqlHtml ?>
+    </details>
+    <?php endif; ?>
+
+    <details class="card" id="config">
+        <summary><h2>Eksempel på config.php</h2></summary>
+        <?php if ($configExample === null): ?>
+            <p class="muted">Filen config_eksempel.txt blev ikke fundet i admin-mappen.</p>
+        <?php else: ?>
+            <p class="muted">Sådan ser config.php ud. Den rigtige config.php ligger kun på serveren og er ikke med i git.</p>
+            <div class="actions">
+                <button type="button" class="copy-btn" data-target="configExample">Kopiér til Claude</button>
+            </div>
+            <textarea id="configExample" readonly spellcheck="false" style="min-height:260px"><?= h($configExample) ?></textarea>
+        <?php endif; ?>
     </details>
     <?php endif; ?>
 </main>
@@ -1776,6 +2449,37 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             lastSuggestion = suggest();
         });
     }
+
+    /* config.php: vis kun forskelle (husk valget). */
+    const onlyDiff = document.getElementById('onlyDiff');
+    const cmpTable = document.getElementById('cfgTable');
+    if (onlyDiff && cmpTable) {
+        const applyOnlyDiff = () => {
+            cmpTable.classList.toggle('only-diff', onlyDiff.checked);
+            let group = null, visible = 0;
+            const finish = () => { if (group) group.classList.toggle('empty', visible === 0); };
+            cmpTable.querySelectorAll('tbody tr').forEach(tr => {
+                if (tr.classList.contains('group')) { finish(); group = tr; visible = 0; }
+                else if (!onlyDiff.checked || tr.classList.contains('diff')) { visible++; }
+            });
+            finish();
+            try { localStorage.setItem('cfgOnlyDiff', onlyDiff.checked ? '1' : ''); } catch (e) {}
+        };
+        try { onlyDiff.checked = localStorage.getItem('cfgOnlyDiff') === '1'; } catch (e) {}
+        onlyDiff.addEventListener('change', applyOnlyDiff);
+        applyOnlyDiff();
+    }
+
+    /* Typevalg: true/false/null har ingen værdi. */
+    document.querySelectorAll('select.type-select').forEach(sel => {
+        const input = sel.form.querySelector('[name="vaerdi"]');
+        const sync = () => { if (input) input.disabled = ['sand', 'falsk', 'null'].includes(sel.value); };
+        sel.addEventListener('change', sync);
+        sync();
+    });
+
+    /* Rul til en visning af ændringer/SQL efter "Vis …". */
+    if (!location.hash) document.querySelector('[data-scroll]')?.scrollIntoView({ block: 'start' });
 
     /* Åbn den sektion, som et #anker i adressen peger på. */
     const openFromHash = () => {
