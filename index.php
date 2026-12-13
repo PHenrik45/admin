@@ -423,7 +423,7 @@ $buildConfigEdit = static function (string $name, array $in) use ($readProjectCo
              'params' => ['op' => $op], 'secret' => false, 'prefixChoice' => null];
     $configs = $readProjectConfigs($name);
     $row = $rowByName($name);
-    $targets = []; // env => ['set', path, src] | ['delete', path]
+    $targets = []; // env => liste af ['set', path, src] | ['delete', path]
 
     try {
         $path = null;
@@ -454,49 +454,114 @@ $buildConfigEdit = static function (string $name, array $in) use ($readProjectCo
             }
             return cfg_value_source($type, $value);
         };
+        /*
+         * Værdien der skal kopieres fra $from. Starter den med miljøets prefix, foreslås det at
+         * skifte til det andet miljøs prefix ($choiceInput: skift, behold eller tom = forslag).
+         */
+        $copyValue = static function (array $path, string $from, string $choiceInput) use ($readEnv, $row, &$pdo): array {
+            $source = $readEnv($from);
+            $leaf = $source['tree']['leaves'][cfg_path_key($path)] ?? null;
+            if ($leaf === null) {
+                throw new ConfigEditException(cfg_path_label($path) . " findes ikke i {$source['label']}.");
+            }
+            $out = ['src' => $leaf['src'], 'prefix' => null, 'notes' => []];
+            if ($row === null || !is_string($leaf['value'])) {
+                return $out;
+            }
+            $value = $leaf['value'];
+            $fromPrefix = $from === 'prod' ? $row['PrefixProd'] : $row['PrefixTest'];
+            $toPrefix = $from === 'prod' ? $row['PrefixTest'] : $row['PrefixProd'];
+            $hasPrefix = $fromPrefix !== '' && $toPrefix !== '' && str_starts_with($value, $fromPrefix)
+                // fx hnp_test_x i prod, når prod-prefixet er hnp_: har allerede testprefixet
+                && !(strlen($toPrefix) > strlen($fromPrefix) && str_starts_with($value, $toPrefix));
+            if (!$hasPrefix) {
+                return $out;
+            }
+            $switched = $toPrefix . substr($value, strlen($fromPrefix));
+            $isTable = count($path) === 2 && $path[0] === 'tables';
+            $dbTablesNow = $isTable && $pdo instanceof PDO ? sql_base_tables($pdo) : [];
+            $choice = $choiceInput;
+            if (!in_array($choice, ['skift', 'behold'], true)) {
+                // Forslag: skift – for tabeller dog ikke, hvis kun tabellen med det gamle prefix findes.
+                $choice = $isTable && !in_array($switched, $dbTablesNow, true) && in_array($value, $dbTablesNow, true) ? 'behold' : 'skift';
+            }
+            $out['prefix'] = ['choice' => $choice, 'from' => $fromPrefix, 'to' => $toPrefix, 'original' => $value, 'switched' => $switched];
+            $final = $choice === 'skift' ? $switched : $value;
+            if ($choice === 'skift') {
+                $out['src'] = cfg_string_source($switched);
+            }
+            if ($isTable && !in_array($final, $dbTablesNow, true)) {
+                $out['notes'][] = "Bemærk: tabellen {$final} findes ikke i databasen.";
+            }
+            return $out;
+        };
 
         switch ($op) {
             case 'copy':
                 $from = $str('fra') === 'test' ? 'test' : 'prod';
                 $to = $from === 'test' ? 'prod' : 'test';
                 $edit['params']['fra'] = $from;
-                $source = $readEnv($from);
-                $leaf = $source['tree']['leaves'][cfg_path_key($path)] ?? null;
-                if ($leaf === null) {
-                    throw new ConfigEditException(cfg_path_label($path) . " findes ikke i {$source['label']}.");
+                $copied = $copyValue($path, $from, $str('prefix'));
+                if ($copied['prefix'] !== null) {
+                    $edit['params']['prefix'] = $copied['prefix']['choice'];
+                    $edit['prefixChoice'] = $copied['prefix'];
                 }
-                $src = $leaf['src'];
-                // Starter værdien med miljøets prefix, foreslås det at skifte til det andet miljøs prefix.
-                if ($row !== null && is_string($leaf['value'])) {
-                    $value = $leaf['value'];
-                    $fromPrefix = $from === 'prod' ? $row['PrefixProd'] : $row['PrefixTest'];
-                    $toPrefix = $from === 'prod' ? $row['PrefixTest'] : $row['PrefixProd'];
-                    $hasPrefix = $fromPrefix !== '' && $toPrefix !== '' && str_starts_with($value, $fromPrefix)
-                        // fx hnp_test_x i prod, når prod-prefixet er hnp_: har allerede testprefixet
-                        && !(strlen($toPrefix) > strlen($fromPrefix) && str_starts_with($value, $toPrefix));
-                    if ($hasPrefix) {
-                        $switched = $toPrefix . substr($value, strlen($fromPrefix));
-                        $isTable = count($path) === 2 && $path[0] === 'tables';
-                        $dbTablesNow = $isTable && $pdo instanceof PDO ? sql_base_tables($pdo) : [];
-                        $choice = $str('prefix');
-                        if (!in_array($choice, ['skift', 'behold'], true)) {
-                            // Forslag: skift – for tabeller dog ikke, hvis kun tabellen med det gamle prefix findes.
-                            $choice = $isTable && !in_array($switched, $dbTablesNow, true) && in_array($value, $dbTablesNow, true) ? 'behold' : 'skift';
-                        }
-                        $edit['params']['prefix'] = $choice;
-                        $edit['prefixChoice'] = ['choice' => $choice, 'from' => $fromPrefix, 'to' => $toPrefix,
-                                                 'original' => $value, 'switched' => $switched];
-                        $final = $choice === 'skift' ? $switched : $value;
-                        if ($choice === 'skift') {
-                            $src = cfg_string_source($switched);
-                        }
-                        if ($isTable && !in_array($final, $dbTablesNow, true)) {
-                            $edit['notes'][] = "Bemærk: tabellen {$final} findes ikke i databasen.";
-                        }
+                array_push($edit['notes'], ...$copied['notes']);
+                $targets[$to][] = ['set', $path, $copied['src']];
+                $edit['title'] = 'Kopiér ' . cfg_path_label($path) . " fra {$cfgEnvLabels[$from]} til {$cfgEnvLabels[$to]}.";
+                break;
+
+            case 'copymany':
+                $from = $str('fra') === 'test' ? 'test' : 'prod';
+                $to = $from === 'test' ? 'prod' : 'test';
+                $prefixChoice = $str('prefix') === 'behold' ? 'behold' : 'skift';
+                $paths = [];
+                foreach (array_filter((array)($in['paths'] ?? []), 'is_string') as $json) {
+                    $one = cfg_path_from_json($json);
+                    if ($one !== null) {
+                        $paths[cfg_path_key($one)] = $one;
                     }
                 }
-                $targets[$to] = ['set', $path, $src];
-                $edit['title'] = 'Kopiér ' . cfg_path_label($path) . " fra {$cfgEnvLabels[$from]} til {$cfgEnvLabels[$to]}.";
+                if (!$paths) {
+                    throw new ConfigEditException('Vælg mindst én linje.');
+                }
+                if (count($paths) > 200) {
+                    throw new ConfigEditException('Vælg højst 200 linjer ad gangen.');
+                }
+                $edit['params'] += ['fra' => $from, 'prefix' => $prefixChoice, 'paths' => array_keys($paths)];
+                $sourceLabel = $readEnv($from)['label'];
+                $targetTree = $readEnv($to)['tree'];
+                $included = [];
+                $skipped = [];
+                foreach ($paths as $key => $one) {
+                    if (!isset($configs[$from]['tree']['leaves'][$key])) {
+                        $skipped[] = cfg_path_label($one) . " (findes ikke i {$sourceLabel})";
+                        continue;
+                    }
+                    $copied = $copyValue($one, $from, $prefixChoice);
+                    $existing = $targetTree['leaves'][$key] ?? null;
+                    if ($existing !== null && trim($existing['src']) === trim($copied['src'])) {
+                        $skipped[] = cfg_path_label($one) . ' (har allerede værdien)';
+                        continue;
+                    }
+                    if ($copied['prefix'] !== null && $prefixChoice === 'skift' && !cfg_is_secret_path($one)) {
+                        $copied['notes'][] = cfg_path_label($one) . ": {$copied['prefix']['original']} → {$copied['prefix']['switched']}";
+                    }
+                    array_push($edit['notes'], ...$copied['notes']);
+                    $targets[$to][] = ['set', $one, $copied['src']];
+                    $included[] = cfg_path_label($one);
+                    if (cfg_is_secret_path($one)) {
+                        $edit['secret'] = true;
+                    }
+                }
+                if (!$included) {
+                    throw new ConfigEditException('Der er intet at overføre: ' . implode(', ', $skipped) . '.');
+                }
+                if ($skipped) {
+                    $edit['notes'][] = 'Springes over: ' . implode(', ', $skipped) . '.';
+                }
+                $edit['title'] = 'Overfør ' . count($included) . ' ' . (count($included) === 1 ? 'linje' : 'linjer')
+                    . " fra {$cfgEnvLabels[$from]} til {$cfgEnvLabels[$to]}: " . implode(', ', $included) . '.';
                 break;
 
             case 'edit':
@@ -506,7 +571,7 @@ $buildConfigEdit = static function (string $name, array $in) use ($readProjectCo
                 if (!isset($c['tree']['leaves'][cfg_path_key($path)])) {
                     throw new ConfigEditException(cfg_path_label($path) . " findes ikke i {$c['label']}.");
                 }
-                $targets[$env] = ['set', $path, $valueFromForm($path)];
+                $targets[$env][] = ['set', $path, $valueFromForm($path)];
                 $edit['title'] = 'Ret ' . cfg_path_label($path) . " i {$cfgEnvLabels[$env]}.";
                 break;
 
@@ -517,7 +582,7 @@ $buildConfigEdit = static function (string $name, array $in) use ($readProjectCo
                 }
                 $edit['params']['miljoer'] = $envs;
                 foreach ($envs as $env) {
-                    $targets[$env] = ['delete', $path];
+                    $targets[$env][] = ['delete', $path];
                 }
                 $edit['title'] = 'Slet ' . cfg_path_label($path) . ' i ' . implode(' og ', array_map(static fn($e) => $cfgEnvLabels[$e], $envs)) . '.';
                 break;
@@ -539,7 +604,7 @@ $buildConfigEdit = static function (string $name, array $in) use ($readProjectCo
                     if (isset($c['tree']['leaves'][cfg_path_key($path)])) {
                         throw new ConfigEditException(cfg_path_label($path) . " findes allerede i {$c['label']}. Brug Ret i stedet.");
                     }
-                    $targets[$env] = ['set', $path, $src];
+                    $targets[$env][] = ['set', $path, $src];
                 }
                 $edit['title'] = 'Tilføj ' . cfg_path_label($path) . ' i ' . implode(' og ', array_map(static fn($e) => $cfgEnvLabels[$e], $envs)) . '.';
                 break;
@@ -548,10 +613,13 @@ $buildConfigEdit = static function (string $name, array $in) use ($readProjectCo
                 throw new ConfigEditException('Ukendt ændring.');
         }
 
-        $edit['secret'] = $path !== null && cfg_is_secret_path($path);
-        foreach ($targets as $env => $target) {
+        $edit['secret'] = $edit['secret'] || ($path !== null && cfg_is_secret_path($path));
+        foreach ($targets as $env => $ops) {
             $c = $readEnv($env);
-            $new = $target[0] === 'set' ? cfg_tree_set($c['code'], $target[1], $target[2]) : cfg_tree_delete($c['code'], $target[1]);
+            $new = $c['code'];
+            foreach ($ops as $target) {
+                $new = $target[0] === 'set' ? cfg_tree_set($new, $target[1], $target[2]) : cfg_tree_delete($new, $target[1]);
+            }
             if ($new === $c['code']) {
                 throw new ConfigEditException("{$c['label']} har allerede denne værdi.");
             }
@@ -1591,6 +1659,10 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         .access-inline select, .access-inline input { width:auto; padding:5px 8px; font-size:13px; border:1px solid var(--line); border-radius:6px; }
         .access-inline input[type="number"] { width:80px; }
         .access-inline input[type="text"] { flex:1 1 120px; }
+        .bulk-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px 14px; padding:8px 12px; margin:0 0 8px; background:#f5f7fa; border-radius:8px; }
+        .bulk-bar button:disabled { opacity:.5; cursor:default; }
+        input.pick { vertical-align:-3px; margin-right:6px; }
+        .codediff .gap { color:#7d8a99; }
         .prefix-choice { padding:10px 12px; margin:0 0 12px; background:#eef3ff; border:1px solid #c9d7f5; border-radius:8px; }
         .cell-actions { display:flex; flex-wrap:wrap; align-items:flex-start; gap:0 12px; margin-top:4px; }
         .cell-actions details.cell-edit { margin-top:0; flex:0 0 auto; }
@@ -2022,7 +2094,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             <div id="config-editor"></div>
             <?php if ($cfgEdit !== null): ?>
                 <div class="sql-preview" id="cfg-preview" data-scroll>
-                    <?php if ($cfgEdit['prefixChoice'] !== null): ?>
+                    <?php if ($cfgEdit['prefixChoice'] !== null && ($cfgEdit['params']['op'] ?? '') === 'copy'): ?>
                         <?php $pc = $cfgEdit['prefixChoice']; $pcSecret = cfg_is_secret_path(cfg_path_from_json((string)$cfgEdit['params']['path']) ?? []); ?>
                         <div class="prefix-choice">
                             <p style="margin:0 0 8px">Værdien starter med prefixet <code><?= h($pc['from']) ?></code>. Skal det skiftes til <code><?= h($pc['to']) ?></code>?</p>
@@ -2054,7 +2126,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                             <p class="muted" style="margin:10px 0 4px"><?= h($file['label']) ?>:</p>
                             <div class="codediff">
                                 <?php foreach ($file['diff'] as [$sign, $lineNo, $text]): ?>
-                                    <div class="<?= $sign === '+' ? 'add' : ($sign === '-' ? 'del' : 'ctx') ?>"><span class="ln"><?= (int)$lineNo ?></span><span class="sign"><?= h($sign) ?></span><?= h($text) ?></div>
+                                    <div class="<?= $sign === '+' ? 'add' : ($sign === '-' ? 'del' : ($sign === '…' ? 'gap' : 'ctx')) ?>"><span class="ln"><?= $lineNo > 0 ? (int)$lineNo : '' ?></span><span class="sign"><?= h($sign) ?></span><?= h($text) ?></div>
                                 <?php endforeach; ?>
                             </div>
                         <?php endforeach; ?>
@@ -2098,6 +2170,22 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                     </span>
                     <label class="env-choice"><input type="checkbox" id="onlyDiff"> Vis kun forskelle</label>
                 </div>
+                <?php if ($cc['envOk']['test'] && $cc['envOk']['prod']): ?>
+                    <form method="post" id="bulkForm" class="bulk-bar">
+                        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                        <input type="hidden" name="action" value="cfgedit_preview">
+                        <input type="hidden" name="projekt" value="<?= h($projectName) ?>">
+                        <input type="hidden" name="op" value="copymany">
+                        <label class="env-choice"><input type="checkbox" id="pickAll"> Vælg alle forskelle</label>
+                        <span class="muted" id="pickCount">0 valgt</span>
+                        <button type="submit" name="fra" value="prod" class="secondary small bulk-btn" disabled>← Overfør valgte til test</button>
+                        <button type="submit" name="fra" value="test" class="secondary small bulk-btn" disabled>Overfør valgte til prod →</button>
+                        <?php if ($projectRow !== null && $projectRow['PrefixTest'] !== '' && $projectRow['PrefixProd'] !== ''): ?>
+                            <input type="hidden" name="prefix" value="behold">
+                            <label class="env-choice"><input type="checkbox" name="prefix" value="skift" checked> Skift prefix (<?= h($projectRow['PrefixTest']) ?> / <?= h($projectRow['PrefixProd']) ?>)</label>
+                        <?php endif; ?>
+                    </form>
+                <?php endif; ?>
                 <table class="list cfg-table" id="cfgTable">
                     <thead><tr><th style="width:22%">Definition</th><th>Test – Web</th><th class="arrows"></th><th>Prod</th></tr></thead>
                     <tbody>
@@ -2111,7 +2199,9 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                             $isTableRow = count($r['path']) === 2 && $r['path'][0] === 'tables';
                             ?>
                             <tr class="<?= $isDiff ? 'diff' : 'same' ?>">
-                                <td><strong><?= h($keyLabel) ?></strong>
+                                <td>
+                                    <?php if ($isDiff): ?><input type="checkbox" class="pick" form="bulkForm" name="paths[]" value="<?= h($pathJson) ?>" aria-label="Vælg <?= h($keyLabel) ?>"><?php endif; ?>
+                                    <strong><?= h($keyLabel) ?></strong>
                                     <?php if ($r['status'] === 'forskel'): ?><br><span class="badge warn">forskellig</span><?php endif; ?>
                                     <?php if ($r['test'] !== null && $r['prod'] !== null): ?>
                                         <form method="post" class="cell-delete row-delete" style="margin-top:4px">
@@ -2911,6 +3001,22 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         try { onlyDiff.checked = localStorage.getItem('cfgOnlyDiff') === '1'; } catch (e) {}
         onlyDiff.addEventListener('change', applyOnlyDiff);
         applyOnlyDiff();
+    }
+
+    /* Flervalg: overfør valgte linjer på én gang. */
+    const bulkForm = document.getElementById('bulkForm');
+    if (bulkForm) {
+        const picks = () => Array.from(document.querySelectorAll('input.pick'));
+        const pickAll = document.getElementById('pickAll');
+        const refreshPicks = () => {
+            const n = picks().filter(cb => cb.checked).length;
+            document.getElementById('pickCount').textContent = n + ' valgt';
+            bulkForm.querySelectorAll('.bulk-btn').forEach(btn => btn.disabled = n === 0);
+            if (pickAll) pickAll.checked = n > 0 && n === picks().length;
+        };
+        picks().forEach(cb => cb.addEventListener('change', refreshPicks));
+        pickAll?.addEventListener('change', () => { picks().forEach(cb => cb.checked = pickAll.checked); refreshPicks(); });
+        refreshPicks();
     }
 
     /* Typevalg: true/false/null har ingen værdi. */
