@@ -1124,7 +1124,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
             case 'bruger_save':
             case 'enhed_toggle':
             case 'enhed_delete':
+            case 'enhed_rename':
             case 'adgang_add':
+            case 'adgang_save':
             case 'adgang_remove':
                 if (!$authReady) {
                     redirect_with_flash($selfUrl, 'error', 'Brugertabellerne findes ikke endnu.');
@@ -1159,6 +1161,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                         redirect_with_flash($selfUrl, 'error', 'Mailadressen bruges allerede af en anden bruger.', ...$back);
                     }
                     redirect_with_flash($selfUrl, 'ok', "{$navn} er gemt.", ...$back);
+                }
+                if ($action === 'enhed_rename') {
+                    $navn = trim((string)($_POST['navn'] ?? ''));
+                    if ($navn === '' || strlen($navn) > 100) {
+                        redirect_with_flash($selfUrl, 'error', 'Skriv et navn til enheden (højst 100 tegn).', ...$back);
+                    }
+                    $pdo->prepare("UPDATE {$te} SET Navn = :n WHERE ID = :id")->execute([':n' => $navn, ':id' => $postId]);
+                    redirect_with_flash($selfUrl, 'ok', "Enheden hedder nu {$navn}.", ...$back);
+                }
+                if ($action === 'adgang_save') {
+                    $nummer = filter_var($_POST['nummer'] ?? '', FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 999999999]]);
+                    $beskrivelse = trim((string)($_POST['beskrivelse'] ?? ''));
+                    if ($nummer === false || strlen($beskrivelse) > 100) {
+                        redirect_with_flash($selfUrl, 'error', 'Skriv et nummer (1 eller større) og en beskrivelse på højst 100 tegn.', ...$back);
+                    }
+                    try {
+                        $pdo->prepare("UPDATE {$ta} SET Nummer = :n, Beskrivelse = :d WHERE ID = :id")
+                            ->execute([':n' => $nummer, ':d' => $beskrivelse, ':id' => $postId]);
+                    } catch (PDOException $e) {
+                        redirect_with_flash($selfUrl, 'error', 'Brugeren har allerede det nummer i projektet.', ...$back);
+                    }
+                    redirect_with_flash($selfUrl, 'ok', "Adgangen er gemt (nr. {$nummer}).", ...$back);
                 }
                 if ($action === 'enhed_toggle' || $action === 'enhed_delete') {
                     if ($postId === $ownDeviceId) {
@@ -1657,6 +1681,12 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         .user-cols { display:grid; grid-template-columns:1fr 1fr; gap:14px 24px; margin-top:10px; }
         .user .sub { font-size:12px; font-weight:700; color:var(--muted); text-transform:uppercase; letter-spacing:.03em; margin-bottom:4px; }
         .user .line { display:flex; justify-content:space-between; gap:10px; font-size:14px; padding:3px 0; border-bottom:1px dashed #edf0f4; }
+        .user .line { flex-wrap:wrap; }
+        .user .line-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; align-items:baseline; gap:0 12px; }
+        .user .line-actions details.cell-edit { margin-top:0; }
+        .user .line:has(details.cell-edit[open]) .line-actions { flex:1 1 100%; justify-content:flex-start; }
+        .user .line-actions details.cell-edit[open] { flex:1 1 100%; order:2; }
+        details.cell-edit input[type="number"] { width:90px; padding:5px 8px; font-size:13px; border:1px solid var(--line); border-radius:6px; }
         .access-inline { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
         .access-inline select, .access-inline input { width:auto; padding:5px 8px; font-size:13px; border:1px solid var(--line); border-radius:6px; }
         .access-inline input[type="number"] { width:80px; }
@@ -2757,8 +2787,18 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                                         <?php if ($isThis): ?><span class="badge ok">denne</span><?php endif; ?>
                                         <span class="muted">· sidst <?= $d['SidstSet'] ? h(date('d.m.Y H:i', (int)strtotime((string)$d['SidstSet']))) : '–' ?><?= $d['SidstIP'] ? ' fra ' . h((string)$d['SidstIP']) : '' ?></span>
                                     </span>
+                                    <span class="line-actions">
+                                        <details class="cell-edit">
+                                            <summary>Ret</summary>
+                                            <form method="post">
+                                                <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                                <input type="hidden" name="action" value="enhed_rename">
+                                                <input type="hidden" name="id" value="<?= (int)$d['ID'] ?>">
+                                                <input type="text" name="navn" value="<?= h((string)$d['Navn']) ?>" required maxlength="100" aria-label="Enhedens navn">
+                                                <button type="submit" class="small">Gem</button>
+                                            </form>
+                                        </details>
                                     <?php if (!$isThis): ?>
-                                        <span>
                                             <form method="post" class="cell-delete">
                                                 <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
                                                 <input type="hidden" name="action" value="enhed_toggle">
@@ -2772,8 +2812,8 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                                                 <input type="hidden" name="id" value="<?= (int)$d['ID'] ?>">
                                                 <button type="submit" class="link-danger">Slet</button>
                                             </form>
-                                        </span>
                                     <?php endif; ?>
+                                    </span>
                                 </div>
                             <?php endforeach; ?>
                             <?php if (empty($authDevicesByUser[$uid])): ?><div class="muted">Ingen tilmeldte enheder endnu.</div><?php endif; ?>
@@ -2783,12 +2823,25 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                             <?php foreach ($authAccessByUser[$uid] ?? [] as $a): ?>
                                 <div class="line">
                                     <span><?= h((string)$a['Projekt']) ?> <strong>nr. <?= (int)$a['Nummer'] ?></strong><?= $a['Beskrivelse'] !== '' ? ' <span class="muted">· ' . h((string)$a['Beskrivelse']) . '</span>' : '' ?></span>
-                                    <form method="post" class="cell-delete">
-                                        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
-                                        <input type="hidden" name="action" value="adgang_remove">
-                                        <input type="hidden" name="id" value="<?= (int)$a['ID'] ?>">
-                                        <button type="submit" class="link-danger">Fjern</button>
-                                    </form>
+                                    <span class="line-actions">
+                                        <details class="cell-edit">
+                                            <summary>Ret</summary>
+                                            <form method="post">
+                                                <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                                <input type="hidden" name="action" value="adgang_save">
+                                                <input type="hidden" name="id" value="<?= (int)$a['ID'] ?>">
+                                                <input type="number" name="nummer" value="<?= (int)$a['Nummer'] ?>" min="1" required aria-label="Nummer">
+                                                <input type="text" name="beskrivelse" value="<?= h((string)$a['Beskrivelse']) ?>" maxlength="100" placeholder="Beskrivelse" aria-label="Beskrivelse">
+                                                <button type="submit" class="small">Gem</button>
+                                            </form>
+                                        </details>
+                                        <form method="post" class="cell-delete">
+                                            <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                            <input type="hidden" name="action" value="adgang_remove">
+                                            <input type="hidden" name="id" value="<?= (int)$a['ID'] ?>">
+                                            <button type="submit" class="link-danger">Fjern</button>
+                                        </form>
+                                    </span>
                                 </div>
                             <?php endforeach; ?>
                             <?php if ($u['Admin']): ?><div class="muted">Admin har adgang til alle projekter.</div><?php endif; ?>
