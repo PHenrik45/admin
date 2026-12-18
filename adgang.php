@@ -189,7 +189,8 @@ function adgang_vaelger(?string $projekt = null): string
  * Hvert element: ['projekt' => mappenavn, 'titel' => beskrivelsen fra admin (eller mappenavnet),
  * 'beskrivelse' => beskrivelsen (kan være tom), 'url' => '/Web/Budget/', 'aktiv' => true for det aktuelle projekt,
  * 'type' => 'projekt'].
- * Er brugeren admin, kommer der til sidst et ekstra element med 'type' => 'admin' og link til admin-siden.
+ * Er brugeren admin, kommer der derefter et element med 'type' => 'admin' og link til admin-siden.
+ * Allersidst kommer altid et element med 'type' => 'enhed' og link til siden, hvor enheden ses og kan afmeldes.
  * Brug den til at tegne en menu i projektets eget layout.
  */
 function adgang_projekter(?string $projekt = null): array
@@ -273,12 +274,22 @@ function adgang_projekter(?string $projekt = null): array
             'type'        => 'admin',
         ];
     }
+    // Altid til sidst: link til enhedens side (se eller afmeld enheden), med vej tilbage hertil.
+    $retur = auth_safe_return((string)($_SERVER['REQUEST_URI'] ?? ''));
+    $list[] = [
+        'projekt'     => '',
+        'titel'       => 'Enhed',
+        'beskrivelse' => 'Denne enhed: ' . $b['enhed'],
+        'url'         => auth_admin_url() . 'tilmeld.php' . ($retur !== '' ? '?retur=' . rawurlencode($retur) : ''),
+        'aktiv'       => false,
+        'type'        => 'enhed',
+    ];
     return $cache[$key] = $list;
 }
 
 /**
  * En enkel menu uden eget design: <nav class="adgang-menu"><ul><li class="aktiv"><a …>Titel</a></li>…</ul></nav>.
- * For admin er sidste punkt <li class="admin"> med link til admin-siden.
+ * Til sidst kommer <li class="admin"> (kun admin) og <li class="enhed">.
  * Projektet styler den selv med CSS (eller tegner sin egen menu ud fra adgang_projekter()).
  * $klasse ændrer nav-elementets class.
  */
@@ -286,7 +297,7 @@ function adgang_menu(?string $projekt = null, string $klasse = 'adgang-menu'): s
 {
     $items = '';
     foreach (adgang_projekter($projekt) as $p) {
-        $class = trim(($p['aktiv'] ? 'aktiv' : '') . ($p['type'] === 'admin' ? ' admin' : ''));
+        $class = trim(($p['aktiv'] ? 'aktiv' : '') . ($p['type'] !== 'projekt' ? ' ' . $p['type'] : ''));
         $items .= '<li' . ($class !== '' ? ' class="' . $class . '"' : '') . '><a href="' . adgang_h($p['url']) . '"'
             . ($p['aktiv'] ? ' aria-current="page"' : '') . '>' . adgang_h($p['titel']) . '</a></li>';
     }

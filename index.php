@@ -2675,7 +2675,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                     . "// b) Eller tegn menuen selv:\n"
                     . "// foreach (adgang_projekter() as \$p) {\n"
                     . "//     // \$p['titel'] (beskrivelsen fra admin, ellers mappenavnet), \$p['projekt'], \$p['url'], \$p['aktiv'] (bool)\n"
-                    . "//     // \$p['type']: 'projekt', eller 'admin' for linket til admin-siden (kun for admin, altid sidst)\n"
+                    . "//     // \$p['type']: 'projekt', eller 'admin' for linket til admin-siden (kun for admin) eller 'enhed' for linket til enhedens side (altid sidst)\n"
                     . "// }\n") ?></textarea>
             <?php endif; ?>
 
