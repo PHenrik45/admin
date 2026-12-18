@@ -187,7 +187,9 @@ function adgang_vaelger(?string $projekt = null): string
  * Projekter brugeren har adgang til, i det miljø siden kører i (test → Web, prod → Prod).
  * Admin får alle projekter. Kun projekter, hvis mappe findes i miljøet, kommer med.
  * Hvert element: ['projekt' => mappenavn, 'titel' => beskrivelsen fra admin (eller mappenavnet),
- * 'beskrivelse' => beskrivelsen (kan være tom), 'url' => '/Web/Budget/', 'aktiv' => true for det aktuelle projekt].
+ * 'beskrivelse' => beskrivelsen (kan være tom), 'url' => '/Web/Budget/', 'aktiv' => true for det aktuelle projekt,
+ * 'type' => 'projekt'].
+ * Er brugeren admin, kommer der til sidst et ekstra element med 'type' => 'admin' og link til admin-siden.
  * Brug den til at tegne en menu i projektets eget layout.
  */
 function adgang_projekter(?string $projekt = null): array
@@ -256,14 +258,27 @@ function adgang_projekter(?string $projekt = null): array
             'beskrivelse' => $description,
             'url'         => $base . rawurlencode($name) . '/',
             'aktiv'       => strcasecmp($name, $b['projekt']) === 0,
+            'type'        => 'projekt',
         ];
     }
     usort($list, static fn(array $x, array $y): int => strnatcasecmp($x['titel'], $y['titel']));
+    // Kun admin: link til admin-siden som sidste element.
+    if ($b['admin']) {
+        $list[] = [
+            'projekt'     => '',
+            'titel'       => 'Admin',
+            'beskrivelse' => 'Administration af projekter og brugere',
+            'url'         => auth_admin_url(),
+            'aktiv'       => false,
+            'type'        => 'admin',
+        ];
+    }
     return $cache[$key] = $list;
 }
 
 /**
  * En enkel menu uden eget design: <nav class="adgang-menu"><ul><li class="aktiv"><a …>Titel</a></li>…</ul></nav>.
+ * For admin er sidste punkt <li class="admin"> med link til admin-siden.
  * Projektet styler den selv med CSS (eller tegner sin egen menu ud fra adgang_projekter()).
  * $klasse ændrer nav-elementets class.
  */
@@ -271,7 +286,8 @@ function adgang_menu(?string $projekt = null, string $klasse = 'adgang-menu'): s
 {
     $items = '';
     foreach (adgang_projekter($projekt) as $p) {
-        $items .= '<li' . ($p['aktiv'] ? ' class="aktiv"' : '') . '><a href="' . adgang_h($p['url']) . '"'
+        $class = trim(($p['aktiv'] ? 'aktiv' : '') . ($p['type'] === 'admin' ? ' admin' : ''));
+        $items .= '<li' . ($class !== '' ? ' class="' . $class . '"' : '') . '><a href="' . adgang_h($p['url']) . '"'
             . ($p['aktiv'] ? ' aria-current="page"' : '') . '>' . adgang_h($p['titel']) . '</a></li>';
     }
     return $items === '' ? '' : '<nav class="' . adgang_h($klasse) . '"><ul>' . $items . '</ul></nav>';
