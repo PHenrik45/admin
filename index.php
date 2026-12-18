@@ -1681,6 +1681,11 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         .user-cols { display:grid; grid-template-columns:1fr 1fr; gap:14px 24px; margin-top:10px; }
         .user .sub { font-size:12px; font-weight:700; color:var(--muted); text-transform:uppercase; letter-spacing:.03em; margin-bottom:4px; }
         .user .line { display:flex; justify-content:space-between; gap:10px; font-size:14px; padding:3px 0; border-bottom:1px dashed #edf0f4; }
+        td.access-actions { width:1%; white-space:nowrap; }
+        td.access-actions:not(:has(details.cell-edit[open])) .cell-actions { flex-wrap:nowrap; }
+        td.access-actions:has(details.cell-edit[open]) { width:auto; white-space:normal; min-width:440px; }
+        td.access-actions .cell-actions { justify-content:flex-end; }
+        td.access-actions details.cell-edit[open] { order:2; }
         .user .line { flex-wrap:wrap; }
         .user .line-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; align-items:baseline; gap:0 12px; }
         .user .line-actions details.cell-edit { margin-top:0; }
@@ -2610,14 +2615,28 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                                 <td><?= h((string)($authUserNames[(int)$a['BrugerID']] ?? '?')) ?></td>
                                 <td><strong><?= (int)$a['Nummer'] ?></strong></td>
                                 <td><?= h((string)$a['Beskrivelse']) ?></td>
-                                <td>
-                                    <form method="post" style="margin:0">
-                                        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
-                                        <input type="hidden" name="action" value="adgang_remove">
-                                        <input type="hidden" name="id" value="<?= (int)$a['ID'] ?>">
-                                        <input type="hidden" name="tilbage_projekt" value="<?= h($projectName) ?>">
-                                        <button type="submit" class="link-danger">Fjern</button>
-                                    </form>
+                                <td class="access-actions">
+                                    <div class="cell-actions">
+                                        <details class="cell-edit">
+                                            <summary>Ret</summary>
+                                            <form method="post">
+                                                <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                                <input type="hidden" name="action" value="adgang_save">
+                                                <input type="hidden" name="id" value="<?= (int)$a['ID'] ?>">
+                                                <input type="hidden" name="tilbage_projekt" value="<?= h($projectName) ?>">
+                                                <input type="number" name="nummer" value="<?= (int)$a['Nummer'] ?>" min="1" required aria-label="Nummer">
+                                                <input type="text" name="beskrivelse" value="<?= h((string)$a['Beskrivelse']) ?>" maxlength="100" placeholder="Beskrivelse" aria-label="Beskrivelse">
+                                                <button type="submit" class="small">Gem</button>
+                                            </form>
+                                        </details>
+                                        <form method="post" class="cell-delete">
+                                            <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                            <input type="hidden" name="action" value="adgang_remove">
+                                            <input type="hidden" name="id" value="<?= (int)$a['ID'] ?>">
+                                            <input type="hidden" name="tilbage_projekt" value="<?= h($projectName) ?>">
+                                            <button type="submit" class="link-danger">Fjern</button>
+                                        </form>
+                                    </div>
                                 </td>
                             </tr>
                         <?php endforeach; ?>
