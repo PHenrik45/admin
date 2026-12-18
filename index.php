@@ -2649,7 +2649,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                 <h3 style="margin-top:22px">Brug i projektets kode</h3>
                 <p class="muted">Sæt dette øverst i projektets sider (før output og før en evt. session_start()). Det virker i både Web og Prod.</p>
                 <div class="actions"><button type="button" class="copy-btn" data-target="adgangSnippet">Kopiér til Claude</button></div>
-                <textarea id="adgangSnippet" readonly spellcheck="false" style="min-height:230px"><?= h("<?php
+                <textarea id="adgangSnippet" readonly spellcheck="false" style="min-height:360px"><?= h("<?php
 "
                     . "// Adgang: enheden skal være tilmeldt, og brugeren skal have adgang til {$projectName}.
 "
@@ -2668,8 +2668,14 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
 "
                     . "// Valg af nummer (vises kun, hvis brugeren har flere numre eller er admin):
 "
-                    . "echo adgang_vaelger();
-") ?></textarea>
+                    . "echo adgang_vaelger();\n\n"
+                    . "// Menu med de projekter, brugeren har adgang til (i samme miljø). Projektet bestemmer selv layoutet:\n"
+                    . "// a) echo adgang_menu();  giver <nav class=\"adgang-menu\"><ul><li class=\"aktiv\"><a ...>Titel</a></li>...</ul></nav>\n"
+                    . "//    uden eget design - style den med projektets CSS.\n"
+                    . "// b) Eller tegn menuen selv:\n"
+                    . "// foreach (adgang_projekter() as \$p) {\n"
+                    . "//     // \$p['titel'] (beskrivelsen fra admin, ellers mappenavnet), \$p['projekt'], \$p['url'], \$p['aktiv'] (bool)\n"
+                    . "// }\n") ?></textarea>
             <?php endif; ?>
 
         <?php elseif ($projectTab === 'indstillinger'): ?>

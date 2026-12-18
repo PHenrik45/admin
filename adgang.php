@@ -8,6 +8,8 @@ declare(strict_types=1);
  *   $bruger = adgang_kraev();
  *   $nummer = $bruger['nummer'];                              // fx budgettets nummer, bruges i SQL
  *   echo adgang_vaelger();                                    // valg af nummer, hvis brugeren har flere
+ *   echo adgang_menu();                                       // links til de andre projekter, brugeren har adgang til
+ *   foreach (adgang_projekter() as $p) { … }                  // eller tegn menuen selv
  *
  * Er enheden ikke tilmeldt, sendes brugeren til tilmeldingen og tilbage igen bagefter.
  * Har brugeren ikke adgang til projektet, vises en side om det, og scriptet stopper.
@@ -179,4 +181,98 @@ function adgang_vaelger(?string $projekt = null): string
             . '<button type="submit">Vis</button>';
     }
     return $html . '</form>';
+}
+
+/**
+ * Projekter brugeren har adgang til, i det miljø siden kører i (test → Web, prod → Prod).
+ * Admin får alle projekter. Kun projekter, hvis mappe findes i miljøet, kommer med.
+ * Hvert element: ['projekt' => mappenavn, 'titel' => beskrivelsen fra admin (eller mappenavnet),
+ * 'beskrivelse' => beskrivelsen (kan være tom), 'url' => '/Web/Budget/', 'aktiv' => true for det aktuelle projekt].
+ * Brug den til at tegne en menu i projektets eget layout.
+ */
+function adgang_projekter(?string $projekt = null): array
+{
+    static $cache = [];
+    $key = (string)$projekt;
+    if (isset($cache[$key])) {
+        return $cache[$key];
+    }
+    $b = adgang_kraev($projekt);
+    $config = auth_config();
+    $pdo = auth_connect($config);
+    if (!$pdo instanceof PDO) {
+        return [];
+    }
+    $t = auth_tables($config);
+    $env = $b['miljo'] === 'prod' ? 'prod' : 'test';
+
+    $root = $env === 'prod'
+        ? (string)($config['paths']['prod'] ?? dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'Prod')
+        : (string)($config['paths']['test'] ?? dirname(__DIR__));
+    $webBase = rtrim(str_replace('\\', '/', dirname(rtrim(auth_admin_url(), '/'))), '/') . '/';
+    $base = $env === 'prod' ? rtrim(str_replace('\\', '/', dirname(rtrim($webBase, '/'))), '/') . '/Prod/' : $webBase;
+
+    $hidden = array_map('strtolower', array_merge(
+        ['vendor', basename(__DIR__), 'GitPHPTemplate', 'GitTemplateWorkflowTarget'],
+        array_filter((array)($config['skjulte_sites'] ?? []), 'is_string')
+    ));
+    $dirs = [];
+    foreach (@scandir($root) ?: [] as $entry) {
+        if ($entry[0] !== '.' && !in_array(strtolower($entry), $hidden, true)
+            && is_dir($root . DIRECTORY_SEPARATOR . $entry) && !is_link($root . DIRECTORY_SEPARATOR . $entry)) {
+            $dirs[strtolower($entry)] = $entry;
+        }
+    }
+
+    if ($b['admin']) {
+        $names = array_values($dirs);
+    } else {
+        $stmt = $pdo->prepare('SELECT DISTINCT Projekt FROM ' . auth_qi($t['adgang']) . ' WHERE BrugerID = :b');
+        $stmt->execute([':b' => $b['id']]);
+        $names = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $name) {
+            if (isset($dirs[strtolower((string)$name)])) {
+                $names[] = $dirs[strtolower((string)$name)];
+            }
+        }
+    }
+
+    $descriptions = [];
+    try {
+        $deployTable = (string)($config['tables']['Deploy'] ?? 'Deploy');
+        foreach ($pdo->query('SELECT Projektnavn, Beskrivelse FROM ' . auth_qi($deployTable))->fetchAll() as $row) {
+            $descriptions[strtolower((string)$row['Projektnavn'])] = trim((string)$row['Beskrivelse']);
+        }
+    } catch (Throwable $e) {
+        // Uden Deploy-tabellen bruges mappenavnene.
+    }
+
+    $list = [];
+    foreach (array_unique($names) as $name) {
+        $description = $descriptions[strtolower($name)] ?? '';
+        $list[] = [
+            'projekt'     => $name,
+            'titel'       => $description !== '' ? $description : $name,
+            'beskrivelse' => $description,
+            'url'         => $base . rawurlencode($name) . '/',
+            'aktiv'       => strcasecmp($name, $b['projekt']) === 0,
+        ];
+    }
+    usort($list, static fn(array $x, array $y): int => strnatcasecmp($x['titel'], $y['titel']));
+    return $cache[$key] = $list;
+}
+
+/**
+ * En enkel menu uden eget design: <nav class="adgang-menu"><ul><li class="aktiv"><a …>Titel</a></li>…</ul></nav>.
+ * Projektet styler den selv med CSS (eller tegner sin egen menu ud fra adgang_projekter()).
+ * $klasse ændrer nav-elementets class.
+ */
+function adgang_menu(?string $projekt = null, string $klasse = 'adgang-menu'): string
+{
+    $items = '';
+    foreach (adgang_projekter($projekt) as $p) {
+        $items .= '<li' . ($p['aktiv'] ? ' class="aktiv"' : '') . '><a href="' . adgang_h($p['url']) . '"'
+            . ($p['aktiv'] ? ' aria-current="page"' : '') . '>' . adgang_h($p['titel']) . '</a></li>';
+    }
+    return $items === '' ? '' : '<nav class="' . adgang_h($klasse) . '"><ul>' . $items . '</ul></nav>';
 }
