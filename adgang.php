@@ -10,6 +10,9 @@ declare(strict_types=1);
  *   echo adgang_vaelger();                                    // valg af nummer, hvis brugeren har flere
  *   echo adgang_menu();                                       // links til de andre projekter, brugeren har adgang til
  *   echo adgang_dropdown('<svg …>…</svg>');                   // den fælles dropdown-menu; projektet leverer kun ikonet
+ *
+ * Sider der også må ses uden adgang: brug $bruger = adgang_bruger(); i stedet (null hvis enheden ikke er tilmeldt,
+ * ellers brugeren med 'har_adgang' => true/false). adgang_dropdown() viser intet for en ikke-tilmeldt enhed.
  *   foreach (adgang_projekter() as $p) { … }                  // eller tegn menuen selv
  *
  * Er enheden ikke tilmeldt, sendes brugeren til tilmeldingen og tilbage igen bagefter.
@@ -66,11 +69,11 @@ function adgang_stop(int $status, string $title, string $text, string $linkUrl =
 }
 
 /**
- * Kræver en tilmeldt enhed med adgang til projektet og returnerer brugeren:
- * ['id', 'navn', 'email', 'admin', 'enhed', 'projekt', 'miljo', 'nummer', 'numre' => [['nummer', 'beskrivelse'], …]].
- * 'nummer' er det valgte nummer (null for admin uden numre i projektet).
+ * Finder brugeren bag enheden uden at kræve noget. Returnerer ['status' => …, 'bruger' => …]:
+ * status 'ok' (har adgang), 'ingen_adgang' (kendt bruger uden adgang til projektet), 'ingen_enhed' (ukendt enhed),
+ * 'ikke_klar' (adgangssystemet kan ikke nås) eller 'ukendt_projekt'.
  */
-function adgang_kraev(?string $projekt = null): array
+function adgang_hent(?string $projekt = null): array
 {
     static $result = [];
     $key = (string)$projekt;
@@ -80,80 +83,124 @@ function adgang_kraev(?string $projekt = null): array
 
     [$detected, $env] = adgang_detect_project();
     $projekt = $projekt ?? $detected;
-    $tilmeld = auth_admin_url() . 'tilmeld.php';
     if ($projekt === '') {
-        adgang_stop(500, 'Ukendt projekt', 'adgang.php kunne ikke finde projektets navn. Angiv det: adgang_kraev(\'Navn\').');
+        return $result[$key] = ['status' => 'ukendt_projekt', 'bruger' => null];
     }
 
     $config = auth_config();
     $pdo = auth_connect($config);
     $t = auth_tables($config);
-    if (!$pdo instanceof PDO || !auth_tables_exist($pdo, $t)) {
-        adgang_stop(503, 'Ikke tilgængelig', 'Adgangssystemet er ikke sat op eller kan ikke nås lige nu.');
+    try {
+        if (!$pdo instanceof PDO || !auth_tables_exist($pdo, $t)) {
+            return $result[$key] = ['status' => 'ikke_klar', 'bruger' => null];
+        }
+        $token = $_COOKIE[AUTH_COOKIE] ?? null;
+        $device = auth_device($pdo, $t, 'TokenHash', is_string($token) ? $token : null);
+    } catch (Throwable $e) {
+        return $result[$key] = ['status' => 'ikke_klar', 'bruger' => null];
     }
-
-    $token = $_COOKIE[AUTH_COOKIE] ?? null;
-    $device = auth_device($pdo, $t, 'TokenHash', is_string($token) ? $token : null);
     if ($device === null) {
-        $retur = auth_safe_return((string)($_SERVER['REQUEST_URI'] ?? ''));
-        header('Cache-Control: no-store');
-        header('Location: ' . $tilmeld . ($retur !== '' ? '?retur=' . rawurlencode($retur) : ''), true, 303);
-        exit;
+        return $result[$key] = ['status' => 'ingen_enhed', 'bruger' => null];
     }
-    auth_touch($pdo, $t, $device, AUTH_COOKIE, (string)$token, '/');
+    if (!headers_sent()) {
+        auth_touch($pdo, $t, $device, AUTH_COOKIE, (string)$token, '/');
+    }
 
     $stmt = $pdo->prepare('SELECT Nummer, Beskrivelse FROM ' . auth_qi($t['adgang']) . ' WHERE BrugerID = :b AND Projekt = :p ORDER BY Nummer');
     $stmt->execute([':b' => $device['BrugerID'], ':p' => $projekt]);
     $numre = array_map(static fn(array $r): array => ['nummer' => (int)$r['Nummer'], 'beskrivelse' => (string)$r['Beskrivelse']], $stmt->fetchAll());
-    if (!$numre && !$device['Admin']) {
-        adgang_stop(403, 'Ingen adgang', "Du ({$device['Navn']}) har ikke adgang til {$projekt}. Kontakt administratoren.", $tilmeld, 'Se hvordan enheden er tilmeldt');
-    }
-    // Admin kan se alle numre, der er givet adgang til i projektet.
-    if ($device['Admin']) {
-        $all = $pdo->prepare('SELECT DISTINCT a.Nummer, MIN(CONCAT(b.Navn, IF(a.Beskrivelse = \'\', \'\', CONCAT(\' – \', a.Beskrivelse)))) AS Beskrivelse
-            FROM ' . auth_qi($t['adgang']) . ' a JOIN ' . auth_qi($t['bruger']) . ' b ON b.ID = a.BrugerID
-            WHERE a.Projekt = :p GROUP BY a.Nummer ORDER BY a.Nummer');
-        $all->execute([':p' => $projekt]);
-        $own = array_column($numre, 'nummer');
-        foreach ($all->fetchAll() as $r) {
-            if (!in_array((int)$r['Nummer'], $own, true)) {
-                $numre[] = ['nummer' => (int)$r['Nummer'], 'beskrivelse' => (string)$r['Beskrivelse']];
+    $harAdgang = $numre !== [] || $device['Admin'];
+    $nummer = null;
+
+    if ($harAdgang) {
+        // Admin kan se alle numre, der er givet adgang til i projektet.
+        if ($device['Admin']) {
+            $all = $pdo->prepare('SELECT DISTINCT a.Nummer, MIN(CONCAT(b.Navn, IF(a.Beskrivelse = \'\', \'\', CONCAT(\' – \', a.Beskrivelse)))) AS Beskrivelse
+                FROM ' . auth_qi($t['adgang']) . ' a JOIN ' . auth_qi($t['bruger']) . ' b ON b.ID = a.BrugerID
+                WHERE a.Projekt = :p GROUP BY a.Nummer ORDER BY a.Nummer');
+            $all->execute([':p' => $projekt]);
+            $own = array_column($numre, 'nummer');
+            foreach ($all->fetchAll() as $r) {
+                if (!in_array((int)$r['Nummer'], $own, true)) {
+                    $numre[] = ['nummer' => (int)$r['Nummer'], 'beskrivelse' => (string)$r['Beskrivelse']];
+                }
             }
         }
-    }
 
-    // Valgt nummer: fra ?adgang_nummer=, ellers det sidst valgte, ellers det første.
-    if (session_status() === PHP_SESSION_NONE && !headers_sent()) {
-        session_start();
-    }
-    $allowed = array_column($numre, 'nummer');
-    $sessionKey = 'adgang_nummer_' . strtolower($projekt) . '_' . $device['BrugerID'];
-    $wanted = $_GET['adgang_nummer'] ?? $_POST['adgang_nummer'] ?? null;
-    if (is_string($wanted) && preg_match('/^\d{1,9}$/', $wanted)) {
-        $wanted = (int)$wanted;
-        if (in_array($wanted, $allowed, true) || ($device['Admin'] && $wanted > 0)) {
-            $_SESSION[$sessionKey] = $wanted;
+        // Valgt nummer: fra ?adgang_nummer=, ellers det sidst valgte, ellers det første.
+        if (session_status() === PHP_SESSION_NONE && !headers_sent()) {
+            session_start();
         }
-    }
-    $nummer = $_SESSION[$sessionKey] ?? null;
-    if (!is_int($nummer) || (!in_array($nummer, $allowed, true) && !$device['Admin'])) {
-        $nummer = $allowed[0] ?? null;
-    }
-    if ($nummer !== null && !in_array($nummer, $allowed, true)) {
-        $numre[] = ['nummer' => $nummer, 'beskrivelse' => 'valgt af admin'];
+        $allowed = array_column($numre, 'nummer');
+        $sessionKey = 'adgang_nummer_' . strtolower($projekt) . '_' . $device['BrugerID'];
+        $wanted = $_GET['adgang_nummer'] ?? $_POST['adgang_nummer'] ?? null;
+        if (is_string($wanted) && preg_match('/^\d{1,9}$/', $wanted) && session_status() === PHP_SESSION_ACTIVE) {
+            $wanted = (int)$wanted;
+            if (in_array($wanted, $allowed, true) || ($device['Admin'] && $wanted > 0)) {
+                $_SESSION[$sessionKey] = $wanted;
+            }
+        }
+        $nummer = session_status() === PHP_SESSION_ACTIVE ? ($_SESSION[$sessionKey] ?? null) : null;
+        if (!is_int($nummer) || (!in_array($nummer, $allowed, true) && !$device['Admin'])) {
+            $nummer = $allowed[0] ?? null;
+        }
+        if ($nummer !== null && !in_array($nummer, $allowed, true)) {
+            $numre[] = ['nummer' => $nummer, 'beskrivelse' => 'valgt af admin'];
+        }
     }
 
     return $result[$key] = [
-        'id'      => $device['BrugerID'],
-        'navn'    => (string)$device['Navn'],
-        'email'   => (string)$device['Email'],
-        'admin'   => $device['Admin'],
-        'enhed'   => (string)$device['EnhedNavn'],
-        'projekt' => $projekt,
-        'miljo'   => $env,
-        'nummer'  => $nummer,
-        'numre'   => $numre,
+        'status' => $harAdgang ? 'ok' : 'ingen_adgang',
+        'bruger' => [
+            'id'         => $device['BrugerID'],
+            'navn'       => (string)$device['Navn'],
+            'email'      => (string)$device['Email'],
+            'admin'      => $device['Admin'],
+            'enhed'      => (string)$device['EnhedNavn'],
+            'projekt'    => $projekt,
+            'miljo'      => $env,
+            'har_adgang' => $harAdgang,
+            'nummer'     => $nummer,
+            'numre'      => $numre,
+        ],
     ];
+}
+
+/**
+ * Den tilmeldte bruger, eller null hvis enheden ikke er tilmeldt. Kræver IKKE adgang til projektet
+ * og sender ikke brugeren videre. 'har_adgang' siger, om brugeren har adgang (så er 'nummer'/'numre' udfyldt).
+ * Bruges på sider, der også kan ses uden adgang.
+ */
+function adgang_bruger(?string $projekt = null): ?array
+{
+    return adgang_hent($projekt)['bruger'];
+}
+
+/**
+ * Kræver en tilmeldt enhed med adgang til projektet og returnerer brugeren:
+ * ['id', 'navn', 'email', 'admin', 'enhed', 'projekt', 'miljo', 'har_adgang', 'nummer', 'numre' => [['nummer', 'beskrivelse'], …]].
+ * 'nummer' er det valgte nummer (null for admin uden numre i projektet).
+ * Ukendt enhed sendes til tilmeldingen, og uden adgang vises en 403-side.
+ */
+function adgang_kraev(?string $projekt = null): array
+{
+    $r = adgang_hent($projekt);
+    $tilmeld = auth_admin_url() . 'tilmeld.php';
+    switch ($r['status']) {
+        case 'ok':
+            return $r['bruger'];
+        case 'ukendt_projekt':
+            adgang_stop(500, 'Ukendt projekt', 'adgang.php kunne ikke finde projektets navn. Angiv det: adgang_kraev(\'Navn\').');
+        case 'ikke_klar':
+            adgang_stop(503, 'Ikke tilgængelig', 'Adgangssystemet er ikke sat op eller kan ikke nås lige nu.');
+        case 'ingen_enhed':
+            $retur = auth_safe_return((string)($_SERVER['REQUEST_URI'] ?? ''));
+            header('Cache-Control: no-store');
+            header('Location: ' . $tilmeld . ($retur !== '' ? '?retur=' . rawurlencode($retur) : ''), true, 303);
+            exit;
+        default:
+            adgang_stop(403, 'Ingen adgang', "Du ({$r['bruger']['navn']}) har ikke adgang til {$r['bruger']['projekt']}. Kontakt administratoren.", $tilmeld, 'Se hvordan enheden er tilmeldt');
+    }
 }
 
 /**
@@ -162,8 +209,8 @@ function adgang_kraev(?string $projekt = null): array
  */
 function adgang_vaelger(?string $projekt = null): string
 {
-    $b = adgang_kraev($projekt);
-    if (count($b['numre']) < 2 && !$b['admin']) {
+    $b = adgang_bruger($projekt);
+    if ($b === null || !$b['har_adgang'] || (count($b['numre']) < 2 && !$b['admin'])) {
         return '';
     }
     $options = '';
@@ -201,7 +248,10 @@ function adgang_projekter(?string $projekt = null): array
     if (isset($cache[$key])) {
         return $cache[$key];
     }
-    $b = adgang_kraev($projekt);
+    $b = adgang_bruger($projekt);
+    if ($b === null) {
+        return $cache[$key] = [];
+    }
     $config = auth_config();
     $pdo = auth_connect($config);
     if (!$pdo instanceof PDO) {
@@ -317,7 +367,10 @@ function adgang_menu(?string $projekt = null, string $klasse = 'adgang-menu'): s
 function adgang_dropdown(string $ikon = '', string $klasse = '', ?string $projekt = null): string
 {
     static $scriptSent = false;
-    $b = adgang_kraev($projekt);
+    $b = adgang_bruger($projekt);
+    if ($b === null) {
+        return '';   // Ikke tilmeldt: ingen menu.
+    }
     $links = adgang_projekter($projekt);
     $projects = array_values(array_filter($links, static fn(array $p): bool => $p['type'] === 'projekt'));
     $system = array_values(array_filter($links, static fn(array $p): bool => $p['type'] !== 'projekt'));
@@ -339,7 +392,7 @@ function adgang_dropdown(string $ikon = '', string $klasse = '', ?string $projek
             $current = $n;
         }
     }
-    if ($b['nummer'] !== null || $b['admin']) {
+    if ($b['har_adgang'] && ($b['nummer'] !== null || $b['admin'])) {
         $html .= '<div class="section"><div class="eyebrow">Viser</div>';
         if (count($b['numre']) > 1 || $b['admin']) {
             $hidden = '';
@@ -373,7 +426,8 @@ function adgang_dropdown(string $ikon = '', string $klasse = '', ?string $projek
     }
 
     // Projekter (kun når der er andre at skifte til).
-    if (count($projects) > 1) {
+    $onlyCurrent = count($projects) === 1 && $projects[0]['aktiv'];
+    if ($projects !== [] && !$onlyCurrent) {
         $html .= '<div class="section"><div class="eyebrow">Projekter</div><ul class="links">';
         foreach ($projects as $p) {
             $html .= '<li><a href="' . adgang_h($p['url']) . '"' . ($p['aktiv'] ? ' class="active" aria-current="page"' : '') . '>'
