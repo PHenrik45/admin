@@ -9,6 +9,7 @@ declare(strict_types=1);
  *   $nummer = $bruger['nummer'];                              // fx budgettets nummer, bruges i SQL
  *   echo adgang_vaelger();                                    // valg af nummer, hvis brugeren har flere
  *   echo adgang_menu();                                       // links til de andre projekter, brugeren har adgang til
+ *   echo adgang_dropdown('<svg …>…</svg>');                   // den fælles dropdown-menu; projektet leverer kun ikonet
  *   foreach (adgang_projekter() as $p) { … }                  // eller tegn menuen selv
  *
  * Er enheden ikke tilmeldt, sendes brugeren til tilmeldingen og tilbage igen bagefter.
@@ -302,4 +303,203 @@ function adgang_menu(?string $projekt = null, string $klasse = 'adgang-menu'): s
             . ($p['aktiv'] ? ' aria-current="page"' : '') . '>' . adgang_h($p['titel']) . '</a></li>';
     }
     return $items === '' ? '' : '<nav class="' . adgang_h($klasse) . '"><ul>' . $items . '</ul></nav>';
+}
+
+/**
+ * Den fælles dropdown-menu (samme design i alle projekter). Projektet leverer kun ikonet og placerer menuen:
+ *
+ *   echo adgang_dropdown('<svg …>…</svg>', 'min-menu');   // ikon-HTML (tom = standardikon) og evt. class til placering
+ *
+ * Menuen viser hvem der er logget ind, valg af nummer, projekterne, Admin (kun admin) og Enhed.
+ * Indholdet ligger i en shadow root, så projektets CSS ikke kan ændre dropdownens udseende.
+ * Ikonet ligger uden for shadow root og styles af projektet. Det må ikke selv være en knap eller et link.
+ */
+function adgang_dropdown(string $ikon = '', string $klasse = '', ?string $projekt = null): string
+{
+    static $scriptSent = false;
+    $b = adgang_kraev($projekt);
+    $links = adgang_projekter($projekt);
+    $projects = array_values(array_filter($links, static fn(array $p): bool => $p['type'] === 'projekt'));
+    $system = array_values(array_filter($links, static fn(array $p): bool => $p['type'] !== 'projekt'));
+
+    if (trim($ikon) === '') {
+        $ikon = '<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">'
+            . '<path d="M4 6h16M4 12h16M4 18h16"/></svg>';
+    }
+
+    // Hvem er logget ind.
+    $html = '<div class="who"><div class="eyebrow">Logget ind som</div>'
+        . '<div class="name">' . adgang_h($b['navn']) . ($b['admin'] ? ' <span class="badge">Admin</span>' : '') . '</div>'
+        . '<div class="meta">' . adgang_h($b['email']) . ($b['enhed'] !== '' ? ' · ' . adgang_h($b['enhed']) : '') . '</div></div>';
+
+    // Nummer.
+    $current = null;
+    foreach ($b['numre'] as $n) {
+        if ($n['nummer'] === $b['nummer']) {
+            $current = $n;
+        }
+    }
+    if ($b['nummer'] !== null || $b['admin']) {
+        $html .= '<div class="section"><div class="eyebrow">Viser</div>';
+        if (count($b['numre']) > 1 || $b['admin']) {
+            $hidden = '';
+            foreach ($_GET as $k => $v) {
+                if ($k !== 'adgang_nummer' && is_string($k) && is_string($v)) {
+                    $hidden .= '<input type="hidden" name="' . adgang_h($k) . '" value="' . adgang_h($v) . '">';
+                }
+            }
+            $html .= '<form method="get" class="pick">' . $hidden;
+            if ($b['numre']) {
+                $html .= '<select name="adgang_nummer" aria-label="Vælg nummer" onchange="this.form.submit()">';
+                if ($b['nummer'] === null) {
+                    $html .= '<option value="" selected disabled>Vælg nummer</option>';
+                }
+                foreach ($b['numre'] as $n) {
+                    $html .= '<option value="' . $n['nummer'] . '"' . ($n['nummer'] === $b['nummer'] ? ' selected' : '') . '>'
+                        . 'Nr. ' . $n['nummer'] . ($n['beskrivelse'] !== '' ? ' – ' . adgang_h($n['beskrivelse']) : '') . '</option>';
+                }
+                $html .= '</select>';
+            }
+            if ($b['admin']) {
+                $html .= '<div class="other"><input type="number" min="1" name="adgang_nummer" placeholder="Andet nr." aria-label="Andet nummer"'
+                    . ' oninput="var s=this.form.querySelector(\'select\'); if(s) s.disabled=this.value!==\'\'">'
+                    . '<button type="submit">Vis</button></div>';
+            }
+            $html .= '</form>';
+        } elseif ($current !== null) {
+            $html .= '<div class="value">Nr. ' . $current['nummer'] . ($current['beskrivelse'] !== '' ? ' – ' . adgang_h($current['beskrivelse']) : '') . '</div>';
+        }
+        $html .= '</div>';
+    }
+
+    // Projekter (kun når der er andre at skifte til).
+    if (count($projects) > 1) {
+        $html .= '<div class="section"><div class="eyebrow">Projekter</div><ul class="links">';
+        foreach ($projects as $p) {
+            $html .= '<li><a href="' . adgang_h($p['url']) . '"' . ($p['aktiv'] ? ' class="active" aria-current="page"' : '') . '>'
+                . '<span class="check" aria-hidden="true">' . ($p['aktiv'] ? '✓' : '') . '</span>'
+                . '<span>' . adgang_h($p['titel']) . '</span></a></li>';
+        }
+        $html .= '</ul></div>';
+    }
+
+    // Admin og Enhed.
+    $icons = [
+        'admin' => '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>',
+        'enhed' => '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg>',
+    ];
+    if ($system) {
+        $html .= '<div class="section system"><ul class="links">';
+        foreach ($system as $p) {
+            $html .= '<li><a href="' . adgang_h($p['url']) . '"><span class="icon">' . ($icons[$p['type']] ?? '') . '</span>'
+                . '<span><span class="title">' . adgang_h($p['titel']) . '</span>'
+                . ($p['type'] === 'enhed' && $p['beskrivelse'] !== '' ? '<span class="sub">' . adgang_h($p['beskrivelse']) . '</span>' : '')
+                . '</span></a></li>';
+        }
+        $html .= '</ul></div>';
+    }
+
+    $css = <<<'CSS'
+:host { display:inline-block; position:relative; }
+details { position:relative; }
+summary { list-style:none; display:flex; align-items:center; justify-content:center; min-width:44px; min-height:44px; cursor:pointer; border-radius:10px; -webkit-tap-highlight-color:transparent; }
+summary::-webkit-details-marker { display:none; }
+summary:focus-visible { outline:2px solid #2457c5; outline-offset:2px; }
+.panel { position:absolute; top:calc(100% + 6px); right:0; z-index:2147483000; width:300px; max-height:calc(100vh - 90px); overflow:auto;
+  background:#fff; color:#17202a; border:1px solid #dfe4ea; border-radius:14px; box-shadow:0 12px 32px rgba(16,24,40,.16), 0 2px 6px rgba(16,24,40,.06);
+  font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; text-align:left; letter-spacing:normal; text-transform:none; }
+.panel * { box-sizing:border-box; }
+.who { padding:14px 16px 12px; background:#f6f8fb; border-bottom:1px solid #e8ecf1; }
+.eyebrow { font-size:11px; font-weight:600; letter-spacing:.05em; text-transform:uppercase; color:#6b7685; margin:0 0 4px; }
+.name { font-size:16px; font-weight:700; color:#17202a; overflow-wrap:anywhere; }
+.badge { display:inline-block; vertical-align:2px; margin-left:4px; padding:1px 7px; border-radius:999px; background:#fff1dc; color:#9a5a00; font-size:11px; font-weight:600; }
+.meta { margin-top:2px; font-size:12px; color:#6b7685; overflow-wrap:anywhere; }
+.section { padding:12px 16px; border-bottom:1px solid #eef1f5; }
+.section:last-child { border-bottom:0; }
+.value { font-weight:600; }
+.pick { margin:0; display:grid; gap:8px; }
+select, input, button { font:inherit; color:inherit; margin:0; }
+select, input { width:100%; padding:8px 10px; border:1px solid #d5dbe3; border-radius:8px; background:#fff; }
+select:focus, input:focus, button:focus-visible { outline:2px solid #2457c5; outline-offset:1px; }
+.other { display:flex; gap:6px; }
+.other input { flex:1 1 auto; min-width:0; }
+button { padding:8px 14px; border:0; border-radius:8px; background:#2457c5; color:#fff; font-weight:600; cursor:pointer; }
+ul.links { list-style:none; margin:0 -8px; padding:0; }
+ul.links li { margin:0; padding:0; }
+ul.links a { display:flex; align-items:center; gap:8px; padding:8px; border-radius:8px; color:#17202a; text-decoration:none; }
+ul.links a:hover { background:#f1f4f8; }
+ul.links a:focus-visible { outline:2px solid #2457c5; outline-offset:-2px; }
+ul.links a.active { font-weight:700; }
+.check { width:16px; flex:0 0 16px; color:#2457c5; font-weight:700; text-align:center; }
+.system { background:#fbfcfd; }
+.icon { width:18px; height:18px; flex:0 0 18px; color:#6b7685; }
+.icon svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
+.title { display:block; }
+.sub { display:block; font-size:12px; color:#6b7685; }
+@media (max-width:560px) {
+  .panel { position:fixed; top:var(--adgang-top, 64px); left:8px; right:8px; width:auto; max-height:calc(100vh - var(--adgang-top, 64px) - 12px); }
+}
+@media (prefers-color-scheme: dark) {
+  .panel { background:#1b2129; color:#e8ecf1; border-color:#313a46; box-shadow:0 12px 32px rgba(0,0,0,.5); }
+  .who { background:#222a34; border-color:#313a46; } .section { border-color:#2a323d; } .system { background:#1e252e; }
+  .name, ul.links a { color:#e8ecf1; } .eyebrow, .meta, .sub, .icon { color:#9aa6b5; }
+  ul.links a:hover { background:#28313c; } select, input { background:#141a21; border-color:#3a4452; }
+  .badge { background:#4a3412; color:#ffcf8a; } .check { color:#7ea6ff; }
+}
+CSS;
+
+    $label = 'Menu – logget ind som ' . $b['navn'];
+    $out = '<adgang-menu' . ($klasse !== '' ? ' class="' . adgang_h($klasse) . '"' : '') . '>'
+        . '<template shadowrootmode="open"><style>' . $css . '</style>'
+        . '<details><summary aria-label="' . adgang_h($label) . '" title="' . adgang_h($label) . '"><slot name="ikon"></slot></summary>'
+        . '<div class="panel">' . $html . '</div></details></template>'
+        . '<span slot="ikon" class="adgang-ikon">' . $ikon . '</span></adgang-menu>';
+
+    if (!$scriptSent) {
+        $scriptSent = true;
+        $out .= <<<'JS'
+<script>
+(function () {
+  function setup() {
+    var hosts = document.querySelectorAll('adgang-menu');
+    hosts.forEach(function (host) {
+      if (!host.shadowRoot) {
+        var t = host.querySelector(':scope > template[shadowrootmode]');
+        if (t && host.attachShadow) { host.attachShadow({ mode: 'open' }).appendChild(t.content); t.remove(); }
+      }
+      var root = host.shadowRoot, d = root && root.querySelector('details');
+      if (!d || d.dataset.ready) return;
+      d.dataset.ready = '1';
+      d.addEventListener('toggle', function () {
+        if (d.open) {
+          host.style.setProperty('--adgang-top', Math.round(host.getBoundingClientRect().bottom + 6) + 'px');
+          document.querySelectorAll('adgang-menu').forEach(function (h) {
+            var o = h !== host && h.shadowRoot && h.shadowRoot.querySelector('details'); if (o) o.open = false;
+          });
+        }
+      });
+      root.querySelectorAll('a').forEach(function (a) { a.addEventListener('click', function () { d.open = false; }); });
+    });
+  }
+  document.addEventListener('click', function (e) {
+    var path = e.composedPath ? e.composedPath() : [];
+    document.querySelectorAll('adgang-menu').forEach(function (host) {
+      var d = host.shadowRoot && host.shadowRoot.querySelector('details');
+      if (d && d.open && path.indexOf(host) === -1) d.open = false;
+    });
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape') return;
+    document.querySelectorAll('adgang-menu').forEach(function (host) {
+      var d = host.shadowRoot && host.shadowRoot.querySelector('details');
+      if (d && d.open) { d.open = false; d.querySelector('summary').focus(); }
+    });
+  });
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', setup); else setup();
+  setup();
+})();
+</script>
+JS;
+    }
+    return $out;
 }
