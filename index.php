@@ -2688,14 +2688,11 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                     . "// Valg af nummer (vises kun, hvis brugeren har flere numre eller er admin):
 "
                     . "echo adgang_vaelger();\n\n"
-                    . "// Menu med de projekter, brugeren har adgang til (i samme miljø). Projektet bestemmer selv layoutet:\n"
-                    . "// a) echo adgang_menu();  giver <nav class=\"adgang-menu\"><ul><li class=\"aktiv\"><a ...>Titel</a></li>...</ul></nav>\n"
-                    . "//    uden eget design - style den med projektets CSS.\n"
-                    . "// b) Eller tegn menuen selv:\n"
-                    . "// foreach (adgang_projekter() as \$p) {\n"
-                    . "//     // \$p['titel'] (beskrivelsen fra admin, ellers mappenavnet), \$p['projekt'], \$p['url'], \$p['aktiv'] (bool)\n"
-                    . "//     // \$p['type']: 'projekt', eller 'admin' for linket til admin-siden (kun for admin) eller 'enhed' for linket til enhedens side (altid sidst)\n"
-                    . "// }\n") ?></textarea>
+                    . "// Menu (samme design i alle projekter): sæt den øverst til højre i sidehovedet.\n"
+                    . "// Projektet bestemmer kun ikonet (tom tekst = standardikon med tre streger) og placeringen via class:\n"
+                    . "echo adgang_dropdown('', 'projekt-menu');\n"
+                    . "// fx: echo adgang_dropdown('<svg viewBox=\"0 0 24 24\" width=\"24\" height=\"24\">...</svg>', 'projekt-menu');\n"
+                    . "// CSS i projektet: .projekt-menu { margin-left:auto; }  .projekt-menu .adgang-ikon { color:#fff; }\n") ?></textarea>
             <?php endif; ?>
 
         <?php elseif ($projectTab === 'indstillinger'): ?>
