@@ -12,7 +12,7 @@ declare(strict_types=1);
  *   echo adgang_dropdown('<svg …>…</svg>');                   // den fælles dropdown-menu; projektet leverer kun ikonet
  *
  * Sider der også må ses uden adgang: brug $bruger = adgang_bruger(); i stedet (null hvis enheden ikke er tilmeldt,
- * ellers brugeren med 'har_adgang' => true/false). adgang_dropdown() viser intet for en ikke-tilmeldt enhed.
+ * ellers brugeren med 'har_adgang' => true/false). adgang_dropdown() viser kun et tilmeldingslink for en ikke-tilmeldt enhed.
  *   foreach (adgang_projekter() as $p) { … }                  // eller tegn menuen selv
  *
  * Er enheden ikke tilmeldt, sendes brugeren til tilmeldingen og tilbage igen bagefter.
@@ -361,6 +361,7 @@ function adgang_menu(?string $projekt = null, string $klasse = 'adgang-menu'): s
  *   echo adgang_dropdown('<svg …>…</svg>', 'min-menu');   // ikon-HTML (tom = standardikon) og evt. class til placering
  *
  * Menuen viser hvem der er logget ind, valg af nummer, projekterne, Admin (kun admin) og Enhed.
+ * Er enheden ikke tilmeldt, vises menuen stadig, men kun med et link til tilmelding.
  * Indholdet ligger i en shadow root, så projektets CSS ikke kan ændre dropdownens udseende.
  * Ikonet ligger uden for shadow root og styles af projektet. Det må ikke selv være en knap eller et link.
  */
@@ -368,9 +369,6 @@ function adgang_dropdown(string $ikon = '', string $klasse = '', ?string $projek
 {
     static $scriptSent = false;
     $b = adgang_bruger($projekt);
-    if ($b === null) {
-        return '';   // Ikke tilmeldt: ingen menu.
-    }
     $links = adgang_projekter($projekt);
     $projects = array_values(array_filter($links, static fn(array $p): bool => $p['type'] === 'projekt'));
     $system = array_values(array_filter($links, static fn(array $p): bool => $p['type'] !== 'projekt'));
@@ -380,77 +378,91 @@ function adgang_dropdown(string $ikon = '', string $klasse = '', ?string $projek
             . '<path d="M4 6h16M4 12h16M4 18h16"/></svg>';
     }
 
-    // Hvem er logget ind.
-    $html = '<div class="who"><div class="eyebrow">Logget ind som</div>'
-        . '<div class="name">' . adgang_h($b['navn']) . ($b['admin'] ? ' <span class="badge">Admin</span>' : '') . '</div>'
-        . '<div class="meta">' . adgang_h($b['email']) . ($b['enhed'] !== '' ? ' · ' . adgang_h($b['enhed']) : '') . '</div></div>';
-
-    // Nummer.
-    $current = null;
-    foreach ($b['numre'] as $n) {
-        if ($n['nummer'] === $b['nummer']) {
-            $current = $n;
-        }
-    }
-    if ($b['har_adgang'] && ($b['nummer'] !== null || $b['admin'])) {
-        $html .= '<div class="section"><div class="eyebrow">Viser</div>';
-        if (count($b['numre']) > 1 || $b['admin']) {
-            $hidden = '';
-            foreach ($_GET as $k => $v) {
-                if ($k !== 'adgang_nummer' && is_string($k) && is_string($v)) {
-                    $hidden .= '<input type="hidden" name="' . adgang_h($k) . '" value="' . adgang_h($v) . '">';
-                }
-            }
-            $html .= '<form method="get" class="pick">' . $hidden;
-            if ($b['numre']) {
-                $html .= '<select name="adgang_nummer" aria-label="Vælg nummer" onchange="this.form.submit()">';
-                if ($b['nummer'] === null) {
-                    $html .= '<option value="" selected disabled>Vælg nummer</option>';
-                }
-                foreach ($b['numre'] as $n) {
-                    $html .= '<option value="' . $n['nummer'] . '"' . ($n['nummer'] === $b['nummer'] ? ' selected' : '') . '>'
-                        . 'Nr. ' . $n['nummer'] . ($n['beskrivelse'] !== '' ? ' – ' . adgang_h($n['beskrivelse']) : '') . '</option>';
-                }
-                $html .= '</select>';
-            }
-            if ($b['admin']) {
-                $html .= '<div class="other"><input type="number" min="1" name="adgang_nummer" placeholder="Andet nr." aria-label="Andet nummer"'
-                    . ' oninput="var s=this.form.querySelector(\'select\'); if(s) s.disabled=this.value!==\'\'">'
-                    . '<button type="submit">Vis</button></div>';
-            }
-            $html .= '</form>';
-        } elseif ($current !== null) {
-            $html .= '<div class="value">Nr. ' . $current['nummer'] . ($current['beskrivelse'] !== '' ? ' – ' . adgang_h($current['beskrivelse']) : '') . '</div>';
-        }
-        $html .= '</div>';
-    }
-
-    // Projekter (kun når der er andre at skifte til).
-    $onlyCurrent = count($projects) === 1 && $projects[0]['aktiv'];
-    if ($projects !== [] && !$onlyCurrent) {
-        $html .= '<div class="section"><div class="eyebrow">Projekter</div><ul class="links">';
-        foreach ($projects as $p) {
-            $html .= '<li><a href="' . adgang_h($p['url']) . '"' . ($p['aktiv'] ? ' class="active" aria-current="page"' : '') . '>'
-                . '<span class="check" aria-hidden="true">' . ($p['aktiv'] ? '✓' : '') . '</span>'
-                . '<span>' . adgang_h($p['titel']) . '</span></a></li>';
-        }
-        $html .= '</ul></div>';
-    }
-
-    // Admin og Enhed.
+    // Ikoner til Admin, Enhed og tilmelding.
     $icons = [
         'admin' => '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>',
         'enhed' => '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg>',
     ];
-    if ($system) {
-        $html .= '<div class="section system"><ul class="links">';
-        foreach ($system as $p) {
-            $html .= '<li><a href="' . adgang_h($p['url']) . '"><span class="icon">' . ($icons[$p['type']] ?? '') . '</span>'
-                . '<span><span class="title">' . adgang_h($p['titel']) . '</span>'
-                . ($p['type'] === 'enhed' && $p['beskrivelse'] !== '' ? '<span class="sub">' . adgang_h($p['beskrivelse']) . '</span>' : '')
-                . '</span></a></li>';
+
+    if ($b === null) {
+        // Ikke tilmeldt: menuen viser kun et link til tilmelding (med vej tilbage til siden).
+        $retur = auth_safe_return((string)($_SERVER['REQUEST_URI'] ?? ''));
+        $tilmeld = auth_admin_url() . 'tilmeld.php' . ($retur !== '' ? '?retur=' . rawurlencode($retur) : '');
+        $html = '<div class="who"><div class="eyebrow">Ikke tilmeldt</div>'
+            . '<div class="meta">Denne enhed er ikke tilmeldt som bruger.</div></div>'
+            . '<div class="section system"><ul class="links"><li><a href="' . adgang_h($tilmeld) . '">'
+            . '<span class="icon">' . $icons['enhed'] . '</span>'
+            . '<span><span class="title">Tilmeld denne enhed</span><span class="sub">Du får en kode på mail</span></span></a></li></ul></div>';
+        $label = 'Menu – ikke tilmeldt';
+    } else {
+        // Hvem er logget ind.
+        $html = '<div class="who"><div class="eyebrow">Logget ind som</div>'
+            . '<div class="name">' . adgang_h($b['navn']) . ($b['admin'] ? ' <span class="badge">Admin</span>' : '') . '</div>'
+            . '<div class="meta">' . adgang_h($b['email']) . ($b['enhed'] !== '' ? ' · ' . adgang_h($b['enhed']) : '') . '</div></div>';
+
+        // Nummer.
+        $current = null;
+        foreach ($b['numre'] as $n) {
+            if ($n['nummer'] === $b['nummer']) {
+                $current = $n;
+            }
         }
-        $html .= '</ul></div>';
+        if ($b['har_adgang'] && ($b['nummer'] !== null || $b['admin'])) {
+            $html .= '<div class="section"><div class="eyebrow">Viser</div>';
+            if (count($b['numre']) > 1 || $b['admin']) {
+                $hidden = '';
+                foreach ($_GET as $k => $v) {
+                    if ($k !== 'adgang_nummer' && is_string($k) && is_string($v)) {
+                        $hidden .= '<input type="hidden" name="' . adgang_h($k) . '" value="' . adgang_h($v) . '">';
+                    }
+                }
+                $html .= '<form method="get" class="pick">' . $hidden;
+                if ($b['numre']) {
+                    $html .= '<select name="adgang_nummer" aria-label="Vælg nummer" onchange="this.form.submit()">';
+                    if ($b['nummer'] === null) {
+                        $html .= '<option value="" selected disabled>Vælg nummer</option>';
+                    }
+                    foreach ($b['numre'] as $n) {
+                        $html .= '<option value="' . $n['nummer'] . '"' . ($n['nummer'] === $b['nummer'] ? ' selected' : '') . '>'
+                            . 'Nr. ' . $n['nummer'] . ($n['beskrivelse'] !== '' ? ' – ' . adgang_h($n['beskrivelse']) : '') . '</option>';
+                    }
+                    $html .= '</select>';
+                }
+                if ($b['admin']) {
+                    $html .= '<div class="other"><input type="number" min="1" name="adgang_nummer" placeholder="Andet nr." aria-label="Andet nummer"'
+                        . ' oninput="var s=this.form.querySelector(\'select\'); if(s) s.disabled=this.value!==\'\'">'
+                        . '<button type="submit">Vis</button></div>';
+                }
+                $html .= '</form>';
+            } elseif ($current !== null) {
+                $html .= '<div class="value">Nr. ' . $current['nummer'] . ($current['beskrivelse'] !== '' ? ' – ' . adgang_h($current['beskrivelse']) : '') . '</div>';
+            }
+            $html .= '</div>';
+        }
+
+        // Projekter (kun når der er andre at skifte til).
+        $onlyCurrent = count($projects) === 1 && $projects[0]['aktiv'];
+        if ($projects !== [] && !$onlyCurrent) {
+            $html .= '<div class="section"><div class="eyebrow">Projekter</div><ul class="links">';
+            foreach ($projects as $p) {
+                $html .= '<li><a href="' . adgang_h($p['url']) . '"' . ($p['aktiv'] ? ' class="active" aria-current="page"' : '') . '>'
+                    . '<span class="check" aria-hidden="true">' . ($p['aktiv'] ? '✓' : '') . '</span>'
+                    . '<span>' . adgang_h($p['titel']) . '</span></a></li>';
+            }
+            $html .= '</ul></div>';
+        }
+
+        if ($system) {
+            $html .= '<div class="section system"><ul class="links">';
+            foreach ($system as $p) {
+                $html .= '<li><a href="' . adgang_h($p['url']) . '"><span class="icon">' . ($icons[$p['type']] ?? '') . '</span>'
+                    . '<span><span class="title">' . adgang_h($p['titel']) . '</span>'
+                    . ($p['type'] === 'enhed' && $p['beskrivelse'] !== '' ? '<span class="sub">' . adgang_h($p['beskrivelse']) . '</span>' : '')
+                    . '</span></a></li>';
+            }
+            $html .= '</ul></div>';
+        }
+        $label = 'Menu – logget ind som ' . $b['navn'];
     }
 
     $css = <<<'CSS'
@@ -502,7 +514,6 @@ ul.links a.active { font-weight:700; }
 }
 CSS;
 
-    $label = 'Menu – logget ind som ' . $b['navn'];
     $out = '<adgang-menu' . ($klasse !== '' ? ' class="' . adgang_h($klasse) . '"' : '') . '>'
         . '<template shadowrootmode="open"><style>' . $css . '</style>'
         . '<details><summary aria-label="' . adgang_h($label) . '" title="' . adgang_h($label) . '"><slot name="ikon"></slot></summary>'
