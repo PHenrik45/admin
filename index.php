@@ -687,14 +687,14 @@ $pladsScan = static function () use ($config, $authTables, $webRoot, $prodRoot, 
         $w = $findChild($webNode, $name);
         $p = $findChild($prodNode, $name);
         $projects[$name] = [
-            'web' => $w['bytes'] ?? null, 'web_filer' => $w['filer'] ?? 0,
-            'prod' => $p['bytes'] ?? null, 'prod_filer' => $p['filer'] ?? 0,
+            'web' => $w['bytes'] ?? null, 'web_filer' => $w['filer'] ?? 0, 'web_tilsyn' => $w['tilsyn'] ?? 0,
+            'prod' => $p['bytes'] ?? null, 'prod_filer' => $p['filer'] ?? 0, 'prod_tilsyn' => $p['tilsyn'] ?? 0,
             'db' => 0, 'db_tabeller' => 0,
         ];
     }
 
     // Database: tabeller fordelt på projekter (config.php's tabeller, ellers prefix).
-    $db = ['bytes' => 0, 'tabeller' => [], 'fejl' => ''];
+    $db = ['bytes' => 0, 'data' => 0, 'indeks' => 0, 'fri' => 0, 'motorer' => [], 'tabeller' => [], 'fejl' => ''];
     if ($pdo instanceof PDO) {
         try {
             $tables = plads_db_tables($pdo);
@@ -729,7 +729,11 @@ $pladsScan = static function () use ($config, $authTables, $webRoot, $prodRoot, 
                     $owner = '(admin)';
                 }
                 $db['bytes'] += $info['bytes'];
-                $db['tabeller'][] = ['navn' => $tname, 'bytes' => $info['bytes'], 'raekker' => $info['raekker'], 'projekt' => $owner];
+                $db['data'] += $info['data'];
+                $db['indeks'] += $info['indeks'];
+                $db['fri'] += $info['fri'];
+                $db['motorer'][$info['motor']] = ($db['motorer'][$info['motor']] ?? 0) + 1;
+                $db['tabeller'][] = ['navn' => $tname, 'bytes' => $info['bytes'], 'fri' => $info['fri'], 'raekker' => $info['raekker'], 'projekt' => $owner];
                 if ($owner !== '' && isset($projects[$owner])) {
                     $projects[$owner]['db'] += $info['bytes'];
                     $projects[$owner]['db_tabeller']++;
@@ -742,6 +746,7 @@ $pladsScan = static function () use ($config, $authTables, $webRoot, $prodRoot, 
     }
 
     return [
+        'version'    => PLADS_VERSION,
         'tid'        => time(),
         'varighed'   => round(microtime(true) - $started, 1),
         'delvis'     => $state['partial'],
@@ -2969,17 +2974,19 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                 }
                 $isSites = $node['navn'] === $plads['web_navn'] || $node['navn'] === $plads['prod_navn'];
                 $projBytes = 0;
+                $projTilsyn = 0;
                 $projCount = 0;
                 foreach ($node['born'] as $child) {
                     if ($isSites && isset($projectSet[strtolower($child['navn'])])) {
                         $projBytes += $child['bytes'];
+                        $projTilsyn += (int)($child['tilsyn'] ?? 0);
                         $projCount++;
                         continue;
                     }
                     $walk($child, $depth + 1, $isSites);
                 }
                 if ($projCount > 0) {
-                    $treeRows[] = [['navn' => "Projekter ({$projCount}) – se ovenfor", 'bytes' => $projBytes, 'filer' => null, 'born' => null, 'loese' => true], $depth + 1];
+                    $treeRows[] = [['navn' => "Projekter ({$projCount}) – se ovenfor", 'bytes' => $projBytes, 'tilsyn' => $projTilsyn, 'filer' => null, 'born' => null, 'loese' => true], $depth + 1];
                 }
             };
             if (is_array($plads['trae'])) {
@@ -2988,12 +2995,13 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             ?>
             <div class="table-scroll">
             <table class="list plads-table">
-                <thead><tr><th>Mappe</th><th class="num">Størrelse</th><th class="num">Filer</th><th class="share">Andel</th></tr></thead>
+                <thead><tr><th>Mappe</th><th class="num">På disk</th><th class="num">Filstørrelse</th><th class="num">Filer</th><th class="share">Andel</th></tr></thead>
                 <tbody>
                 <?php foreach ($treeRows as [$node, $depth]): ?>
                     <tr class="<?= !empty($node['loese']) ? 'muted-row' : '' ?>">
                         <td style="padding-left:<?= 8 + $depth * 18 ?>px"><?= $node['born'] !== null ? '<strong>' . h((string)$node['navn']) . '</strong>' : h((string)$node['navn']) ?></td>
                         <td class="num"><?= h(plads_format((int)$node['bytes'])) ?></td>
+                        <td class="num"><?= isset($node['tilsyn']) ? h(plads_format((int)$node['tilsyn'])) : '' ?></td>
                         <td class="num"><?= $node['filer'] === null ? '' : h(number_format((int)$node['filer'], 0, ',', '.')) ?></td>
                         <td class="share"><?= $bar((int)$node['bytes'], $pTotal) ?> <span class="muted"><?= h($pct((int)$node['bytes'], $pTotal)) ?></span></td>
                     </tr>
@@ -3025,6 +3033,17 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                 $adminOwned = array_filter($plads['db']['tabeller'], static fn(array $t): bool => $t['projekt'] === '(admin)');
                 ?>
                 <p class="muted"><?= count($plads['db']['tabeller']) ?> tabeller i alt. Admin-sidens egne tabeller: <?= count($adminOwned) ?>, <?= h(plads_format(array_sum(array_column($adminOwned, 'bytes')))) ?>. Ikke tilknyttet: <?= count($unassigned) ?> tabeller, <?= h(plads_format(array_sum(array_column($unassigned, 'bytes')))) ?>.</p>
+            <?php endif; ?>
+
+            <h3>Til Claude</h3>
+            <?php if ((int)($plads['version'] ?? 1) < PLADS_VERSION): ?>
+                <p class="muted">Klik "Beregn igen" for at få alle tal med (filstørrelser, mapper og databasens ubrugte plads).</p>
+            <?php else: ?>
+                <p class="muted">Kopiér tallene og indsæt dem i samtalen med Claude. Teksten indeholder mappe- og tabelnavne og størrelser, men ingen stier, koder eller brugerdata. Skriv gerne kontrolpanelets tal i linjen "Webhotellets kontrolpanel viser".</p>
+                <div class="actions"><button type="button" class="copy-btn" data-target="pladsClaude">Kopiér til Claude</button></div>
+                <details class="cell-edit" style="margin-top:8px"><summary>Vis teksten</summary>
+                    <textarea id="pladsClaude" readonly spellcheck="false" style="min-height:300px; margin-top:6px"><?= h(plads_claude_text($plads, $pladsKvote)) ?></textarea>
+                </details>
             <?php endif; ?>
         <?php endif; ?>
 
