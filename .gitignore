@@ -14,3 +14,6 @@ config.php
 # Operating system
 .DS_Store
 Thumbs.db
+
+# Beregnet pladsforbrug (genereres på serveren)
+plads-cache.php

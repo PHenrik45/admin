@@ -8,6 +8,7 @@ require_once __DIR__ . '/sql_lib.php';
 require_once __DIR__ . '/config_lib.php';
 require_once __DIR__ . '/config_tree_lib.php';
 require_once __DIR__ . '/auth_lib.php';
+require_once __DIR__ . '/plads_lib.php';
 
 function h(string $value): string
 {
@@ -648,6 +649,114 @@ $cfgEdit = null;
 /* POST-handlinger (kræver IP-adgang og gyldig CSRF-token)             */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Pladsforbrug                                                        */
+/* ------------------------------------------------------------------ */
+
+/** Beregner pladsforbruget (mapper og database) og gemmer det. Kun læsning, bortset fra cache-filen. */
+$pladsScan = static function () use ($config, $authTables, $webRoot, $prodRoot, $allSites, $deployRows, $prefixColumnsMissing, $readProjectConfigs, &$pdo): array {
+    @set_time_limit(120);
+    $started = microtime(true);
+    $state = ['deadline' => $started + PLADS_TIME_BUDGET, 'partial' => false, 'unreadable' => 0];
+
+    $web = (string)realpath($webRoot);
+    $prod = (string)realpath($prodRoot);
+    $public = $web !== '' ? dirname($web) : '';
+    $home = $public !== '' ? dirname($public) : '';
+    // Hjemmemappen kan være utilgængelig (open_basedir); så startes der i public_html.
+    $root = ($home !== '' && @opendir($home) !== false) ? $home : $public;
+    $rootLabel = $root === $home ? 'Hjemmemappe' : basename($public);
+    $expand = array_values(array_filter([$home, $public, $web, $prod], static fn($p) => $p !== ''));
+    $tree = $root !== '' ? plads_tree($root, $rootLabel, $expand, $state) : null;
+
+    // Find projekternes mapper i træet.
+    $findChild = static function (?array $node, string $name): ?array {
+        foreach ($node['born'] ?? [] as $child) {
+            if ($child['navn'] === $name) {
+                return $child;
+            }
+        }
+        return null;
+    };
+    $publicNode = $root === $home ? $findChild($tree, basename($public)) : $tree;
+    $webNode = $findChild($publicNode, basename($web));
+    $prodNode = $findChild($publicNode, basename($prod));
+
+    $projects = [];
+    foreach ($allSites as $name) {
+        $w = $findChild($webNode, $name);
+        $p = $findChild($prodNode, $name);
+        $projects[$name] = [
+            'web' => $w['bytes'] ?? null, 'web_filer' => $w['filer'] ?? 0,
+            'prod' => $p['bytes'] ?? null, 'prod_filer' => $p['filer'] ?? 0,
+            'db' => 0, 'db_tabeller' => 0,
+        ];
+    }
+
+    // Database: tabeller fordelt på projekter (config.php's tabeller, ellers prefix).
+    $db = ['bytes' => 0, 'tabeller' => [], 'fejl' => ''];
+    if ($pdo instanceof PDO) {
+        try {
+            $tables = plads_db_tables($pdo);
+            $owners = [];
+            foreach ($allSites as $name) {
+                $names = [];
+                foreach ($readProjectConfigs($name) as $cfg) {
+                    foreach ($cfg['tree']['leaves'] ?? [] as $leaf) {
+                        if (($leaf['path'][0] ?? '') === 'tables' && count($leaf['path']) === 2 && is_string($leaf['value'])) {
+                            $names[] = $leaf['value'];
+                        }
+                    }
+                }
+                $row = null;
+                foreach ($deployRows as $r) {
+                    if (strcasecmp((string)$r['Projektnavn'], $name) === 0) {
+                        $row = $r;
+                    }
+                }
+                $prefixes = $row !== null && !$prefixColumnsMissing ? [(string)($row['PrefixTest'] ?? ''), (string)($row['PrefixProd'] ?? '')] : [];
+                $owners[$name] = ['tabeller' => $names, 'prefixer' => $prefixes];
+            }
+            $assigned = plads_assign_tables($tables, $owners);
+            // Admin-sidens egne tabeller (Deploy, IP-tabel og brugertabellerne).
+            $adminTables = array_map('strtolower', array_merge(
+                array_values(array_filter((array)($config['tables'] ?? []), 'is_string')),
+                array_values($authTables)
+            ));
+            foreach ($tables as $tname => $info) {
+                $owner = $assigned[$tname] ?? '';
+                if ($owner === '' && in_array(strtolower((string)$tname), $adminTables, true)) {
+                    $owner = '(admin)';
+                }
+                $db['bytes'] += $info['bytes'];
+                $db['tabeller'][] = ['navn' => $tname, 'bytes' => $info['bytes'], 'raekker' => $info['raekker'], 'projekt' => $owner];
+                if ($owner !== '' && isset($projects[$owner])) {
+                    $projects[$owner]['db'] += $info['bytes'];
+                    $projects[$owner]['db_tabeller']++;
+                }
+            }
+            usort($db['tabeller'], static fn(array $a, array $b): int => $b['bytes'] <=> $a['bytes']);
+        } catch (Throwable $e) {
+            $db['fejl'] = 'Databasens størrelse kunne ikke læses.';
+        }
+    }
+
+    return [
+        'tid'        => time(),
+        'varighed'   => round(microtime(true) - $started, 1),
+        'delvis'     => $state['partial'],
+        'ulaeselige' => $state['unreadable'],
+        'rod'        => $rootLabel,
+        'hjemme'     => $root === $home,
+        'web_navn'   => basename($web),
+        'prod_navn'  => basename($prod),
+        'public_navn'=> basename($public),
+        'trae'       => $tree,
+        'projekter'  => $projects,
+        'db'         => $db,
+    ];
+};
+
 $action = $_POST['action'] ?? '';
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '') {
     if (!$isAuthorized) {
@@ -1214,6 +1323,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                 $pdo->prepare("DELETE FROM {$ta} WHERE ID = :id")->execute([':id' => $postId]);
                 redirect_with_flash($selfUrl, 'ok', 'Adgangen er fjernet.', ...$back);
 
+            case 'plads_scan':
+                $result = $pladsScan();
+                if (!plads_cache_write($result)) {
+                    redirect_with_flash($selfUrl, 'error', 'Pladsforbruget blev beregnet, men kunne ikke gemmes i admin-mappen (plads-cache.php).', [], 'plads');
+                }
+                redirect_with_flash($selfUrl, 'ok', 'Pladsforbruget er beregnet på ' . number_format((float)$result['varighed'], 1, ',', '') . ' sek.'
+                    . ($result['delvis'] ? ' Beregningen tog for lang tid og blev stoppet, så tallene er for lave.' : ''), [], 'plads');
+
             case 'project_delete_cancel':
                 $cancelled = (string)($_SESSION['delete_pending']['name'] ?? '');
                 unset($_SESSION['delete_pending']);
@@ -1668,6 +1785,20 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         table.cfg-table td.arrows form { margin:0 0 4px; }
         table.cfg-table td.arrows button { white-space:nowrap; }
         table.cfg-table.only-diff tr.same, table.cfg-table.only-diff tr.group.empty { display:none; }
+        .summary-note { font-size:14px; font-weight:500; color:var(--muted); margin-left:8px; }
+        .plads-stats { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:12px; margin:6px 0 12px; }
+        .plads-stats .stat { border:1px solid var(--line); border-radius:10px; padding:10px 14px; }
+        .plads-stats .stat-label { font-size:12px; font-weight:700; color:var(--muted); text-transform:uppercase; letter-spacing:.03em; }
+        .plads-stats .stat-value { font-size:22px; font-weight:700; margin:2px 0; }
+        .quota { height:10px; border-radius:999px; background:#eef1f5; overflow:hidden; margin:0 0 14px; }
+        .quota span { display:block; height:100%; background:#2457c5; }
+        .quota.high span { background:#c4320a; }
+        .table-scroll { overflow-x:auto; }
+        table.plads-table td.num, table.plads-table th.num { text-align:right; white-space:nowrap; }
+        table.plads-table td.share, table.plads-table th.share { width:200px; white-space:nowrap; }
+        table.plads-table tr.muted-row td { color:var(--muted); }
+        .pbar { display:inline-block; width:110px; height:8px; vertical-align:middle; border-radius:999px; background:#eef1f5; overflow:hidden; margin-right:6px; }
+        .pbar span { display:block; height:100%; background:#7ea0e6; }
         .whoami { margin:-14px 0 18px; font-size:13px; color:var(--muted); }
         .whoami a { color:var(--accent); }
         .access-form { display:grid; grid-template-columns:minmax(150px,1fr) minmax(100px,.6fr) minmax(160px,1.4fr) auto; gap:10px 14px; align-items:end; }
@@ -2765,6 +2896,147 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         </div>
     </section>
     <?php endif; ?>
+
+    <?php
+    $plads = plads_cache_read();
+    $pladsKvote = (float)($config['plads']['kvote_gb'] ?? 0) * 1024 ** 3;
+    ?>
+    <details class="card" id="plads">
+        <summary><h2>Pladsforbrug<?php if ($plads !== null): ?> <span class="summary-note"><?= h(plads_format((int)(($plads['trae']['bytes'] ?? 0) + $plads['db']['bytes']))) ?></span><?php endif; ?></h2></summary>
+        <?php if ($plads === null): ?>
+            <p class="muted">Pladsforbruget er ikke beregnet endnu. Beregningen gennemløber alle filer på webhotellet og læser databasens tabelstørrelser. Intet bliver ændret.</p>
+        <?php else: ?>
+            <?php
+            $pFiles = (int)($plads['trae']['bytes'] ?? 0);
+            $pDb = (int)$plads['db']['bytes'];
+            $pTotal = $pFiles + $pDb;
+            $pMax = $pladsKvote > 0 ? $pladsKvote : max(1, $pTotal);
+            $pct = static fn(int|float $part, int|float $whole): string => $whole > 0 ? number_format(100 * $part / $whole, $part / $whole < 0.1 ? 1 : 0, ',', '') . ' %' : '';
+            $bar = static fn(int|float $part, int|float $whole): string => '<span class="pbar"><span style="width:' . ($whole > 0 ? min(100, round(100 * $part / $whole, 1)) : 0) . '%"></span></span>';
+            ?>
+            <div class="plads-stats">
+                <div class="stat"><div class="stat-label">I alt</div><div class="stat-value"><?= h(plads_format($pTotal)) ?></div>
+                    <?php if ($pladsKvote > 0): ?><div class="muted"><?= h($pct($pTotal, $pladsKvote)) ?> af <?= h(plads_format($pladsKvote)) ?></div><?php endif; ?></div>
+                <div class="stat"><div class="stat-label">Filer (<?= h(strtolower((string)$plads['rod'])) ?>)</div><div class="stat-value"><?= h(plads_format($pFiles)) ?></div>
+                    <div class="muted"><?= h(number_format((int)($plads['trae']['filer'] ?? 0), 0, ',', '.')) ?> filer</div></div>
+                <div class="stat"><div class="stat-label">Database</div><div class="stat-value"><?= h(plads_format($pDb)) ?></div>
+                    <div class="muted"><?= count($plads['db']['tabeller']) ?> tabeller</div></div>
+            </div>
+            <?php if ($pladsKvote > 0): ?>
+                <div class="quota <?= $pTotal / $pladsKvote > 0.9 ? 'high' : '' ?>"><span style="width:<?= min(100, round(100 * $pTotal / $pladsKvote, 1)) ?>%"></span></div>
+            <?php endif; ?>
+            <?php if ($plads['delvis']): ?>
+                <div class="error">Beregningen tog for lang tid og blev stoppet, så tallene er for lave.</div>
+            <?php endif; ?>
+            <?php if (!$plads['hjemme']): ?>
+                <p class="muted">Hjemmemappen kan ikke læses fra PHP, så kun <?= h((string)$plads['public_navn']) ?> er talt med (fx ikke mail og logfiler).</p>
+            <?php endif; ?>
+            <?php if ($plads['db']['fejl'] !== ''): ?><div class="error"><?= h($plads['db']['fejl']) ?></div><?php endif; ?>
+
+            <h3>Projekter</h3>
+            <?php
+            $pRows = $plads['projekter'];
+            uasort($pRows, static fn(array $a, array $b): int => ((int)$b['web'] + (int)$b['prod'] + $b['db']) <=> ((int)$a['web'] + (int)$a['prod'] + $a['db']));
+            ?>
+            <div class="table-scroll">
+            <table class="list plads-table">
+                <thead><tr><th>Projekt</th><th class="num">Test (<?= h((string)$plads['web_navn']) ?>)</th><th class="num">Prod</th><th class="num">Database</th><th class="num">I alt</th><th class="share">Andel</th></tr></thead>
+                <tbody>
+                <?php foreach ($pRows as $pn => $pr): ?>
+                    <?php $sum = (int)$pr['web'] + (int)$pr['prod'] + (int)$pr['db']; ?>
+                    <tr>
+                        <td><?php if (in_array($pn, $projectNames, true)): ?><a href="<?= h($selfUrl . '?' . http_build_query($pq($pn, 'oversigt'))) ?>"><?= h((string)$pn) ?></a><?php else: ?><?= h((string)$pn) ?><?php endif; ?></td>
+                        <td class="num"><?= $pr['web'] === null ? '<span class="muted">–</span>' : h(plads_format((int)$pr['web'])) ?></td>
+                        <td class="num"><?= $pr['prod'] === null ? '<span class="muted">–</span>' : h(plads_format((int)$pr['prod'])) ?></td>
+                        <td class="num"><?= $pr['db_tabeller'] > 0 ? h(plads_format((int)$pr['db'])) . ' <span class="muted">(' . (int)$pr['db_tabeller'] . ')</span>' : '<span class="muted">–</span>' ?></td>
+                        <td class="num"><strong><?= h(plads_format($sum)) ?></strong></td>
+                        <td class="share"><?= $bar($sum, $pTotal) ?> <span class="muted"><?= h($pct($sum, $pTotal)) ?></span></td>
+                    </tr>
+                <?php endforeach; ?>
+                </tbody>
+            </table>
+            </div>
+            <p class="muted">Database-kolonnen tæller tabellerne i projektets config.php og ellers tabeller med projektets prefix (tal i parentes = antal tabeller).</p>
+
+            <h3>Mapper</h3>
+            <?php
+            $projectSet = array_flip(array_map('strtolower', array_keys($plads['projekter'])));
+            $treeRows = [];
+            $walk = static function (array $node, int $depth, bool $inSites) use (&$walk, &$treeRows, $projectSet, $plads): void {
+                $treeRows[] = [$node, $depth];
+                if ($node['born'] === null) {
+                    return;
+                }
+                $isSites = $node['navn'] === $plads['web_navn'] || $node['navn'] === $plads['prod_navn'];
+                $projBytes = 0;
+                $projCount = 0;
+                foreach ($node['born'] as $child) {
+                    if ($isSites && isset($projectSet[strtolower($child['navn'])])) {
+                        $projBytes += $child['bytes'];
+                        $projCount++;
+                        continue;
+                    }
+                    $walk($child, $depth + 1, $isSites);
+                }
+                if ($projCount > 0) {
+                    $treeRows[] = [['navn' => "Projekter ({$projCount}) – se ovenfor", 'bytes' => $projBytes, 'filer' => null, 'born' => null, 'loese' => true], $depth + 1];
+                }
+            };
+            if (is_array($plads['trae'])) {
+                $walk($plads['trae'], 0, false);
+            }
+            ?>
+            <div class="table-scroll">
+            <table class="list plads-table">
+                <thead><tr><th>Mappe</th><th class="num">Størrelse</th><th class="num">Filer</th><th class="share">Andel</th></tr></thead>
+                <tbody>
+                <?php foreach ($treeRows as [$node, $depth]): ?>
+                    <tr class="<?= !empty($node['loese']) ? 'muted-row' : '' ?>">
+                        <td style="padding-left:<?= 8 + $depth * 18 ?>px"><?= $node['born'] !== null ? '<strong>' . h((string)$node['navn']) . '</strong>' : h((string)$node['navn']) ?></td>
+                        <td class="num"><?= h(plads_format((int)$node['bytes'])) ?></td>
+                        <td class="num"><?= $node['filer'] === null ? '' : h(number_format((int)$node['filer'], 0, ',', '.')) ?></td>
+                        <td class="share"><?= $bar((int)$node['bytes'], $pTotal) ?> <span class="muted"><?= h($pct((int)$node['bytes'], $pTotal)) ?></span></td>
+                    </tr>
+                <?php endforeach; ?>
+                </tbody>
+            </table>
+            </div>
+
+            <?php if ($plads['db']['tabeller']): ?>
+                <h3>Største tabeller</h3>
+                <div class="table-scroll">
+                <table class="list plads-table">
+                    <thead><tr><th>Tabel</th><th>Projekt</th><th class="num">Rækker (ca.)</th><th class="num">Størrelse</th><th class="share">Andel</th></tr></thead>
+                    <tbody>
+                    <?php foreach (array_slice($plads['db']['tabeller'], 0, 15) as $t): ?>
+                        <tr>
+                            <td><code><?= h((string)$t['navn']) ?></code></td>
+                            <td><?= $t['projekt'] !== '' ? h((string)$t['projekt']) : '<span class="muted">ikke tilknyttet</span>' ?></td>
+                            <td class="num"><?= h(number_format((int)$t['raekker'], 0, ',', '.')) ?></td>
+                            <td class="num"><?= h(plads_format((int)$t['bytes'])) ?></td>
+                            <td class="share"><?= $bar((int)$t['bytes'], $pTotal) ?> <span class="muted"><?= h($pct((int)$t['bytes'], $pTotal)) ?></span></td>
+                        </tr>
+                    <?php endforeach; ?>
+                    </tbody>
+                </table>
+                </div>
+                <?php
+                $unassigned = array_filter($plads['db']['tabeller'], static fn(array $t): bool => $t['projekt'] === '');
+                $adminOwned = array_filter($plads['db']['tabeller'], static fn(array $t): bool => $t['projekt'] === '(admin)');
+                ?>
+                <p class="muted"><?= count($plads['db']['tabeller']) ?> tabeller i alt. Admin-sidens egne tabeller: <?= count($adminOwned) ?>, <?= h(plads_format(array_sum(array_column($adminOwned, 'bytes')))) ?>. Ikke tilknyttet: <?= count($unassigned) ?> tabeller, <?= h(plads_format(array_sum(array_column($unassigned, 'bytes')))) ?>.</p>
+            <?php endif; ?>
+        <?php endif; ?>
+
+        <form method="post" class="actions" style="margin-top:14px">
+            <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+            <input type="hidden" name="action" value="plads_scan">
+            <button type="submit"><?= $plads === null ? 'Beregn pladsforbrug' : 'Beregn igen' ?></button>
+            <?php if ($plads !== null): ?>
+                <span class="muted">Beregnet <?= h(date('d.m.Y H:i', (int)$plads['tid'])) ?> (<?= h(number_format((float)$plads['varighed'], 1, ',', '')) ?> sek.)<?= $plads['ulaeselige'] > 0 ? ' · ' . (int)$plads['ulaeselige'] . ' mapper kunne ikke læses' : '' ?><?= $pladsKvote <= 0 ? ' · Sæt \'plads\' => [\'kvote_gb\' => …] i config.php for at se forbruget i forhold til kvoten.' : '' ?></span>
+            <?php endif; ?>
+        </form>
+    </details>
 
     <?php if ($authReady): ?>
     <details class="card" id="brugere">
