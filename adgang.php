@@ -204,13 +204,13 @@ function adgang_kraev(?string $projekt = null): array
 }
 
 /**
- * HTML til at skifte nummer, når brugeren har flere (admin kan også skrive et nummer).
+ * HTML til at skifte nummer. Tom, hvis der ikke er flere numre at vælge mellem (admin kan også skrive et nummer).
  * Returnerer en tom tekst, hvis der ikke er noget at vælge.
  */
 function adgang_vaelger(?string $projekt = null): string
 {
     $b = adgang_bruger($projekt);
-    if ($b === null || !$b['har_adgang'] || (count($b['numre']) < 2 && !$b['admin'])) {
+    if ($b === null || !$b['har_adgang'] || count($b['numre']) < 2) {
         return '';
     }
     $options = '';
@@ -407,9 +407,10 @@ function adgang_dropdown(string $ikon = '', string $klasse = '', ?string $projek
                 $current = $n;
             }
         }
-        if ($b['har_adgang'] && ($b['nummer'] !== null || $b['admin'])) {
+        // Nummer: vælger kun når der er flere numre at skifte mellem, ellers blot det viste nummer.
+        if ($b['har_adgang'] && $b['nummer'] !== null) {
             $html .= '<div class="section"><div class="eyebrow">Viser</div>';
-            if (count($b['numre']) > 1 || $b['admin']) {
+            if (count($b['numre']) > 1) {
                 $hidden = '';
                 foreach ($_GET as $k => $v) {
                     if ($k !== 'adgang_nummer' && is_string($k) && is_string($v)) {
@@ -419,9 +420,6 @@ function adgang_dropdown(string $ikon = '', string $klasse = '', ?string $projek
                 $html .= '<form method="get" class="pick">' . $hidden;
                 if ($b['numre']) {
                     $html .= '<select name="adgang_nummer" aria-label="Vælg nummer" onchange="this.form.submit()">';
-                    if ($b['nummer'] === null) {
-                        $html .= '<option value="" selected disabled>Vælg nummer</option>';
-                    }
                     foreach ($b['numre'] as $n) {
                         $html .= '<option value="' . $n['nummer'] . '"' . ($n['nummer'] === $b['nummer'] ? ' selected' : '') . '>'
                             . 'Nr. ' . $n['nummer'] . ($n['beskrivelse'] !== '' ? ' – ' . adgang_h($n['beskrivelse']) : '') . '</option>';
