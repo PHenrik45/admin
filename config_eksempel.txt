@@ -18,6 +18,11 @@ return [
     ],
 
 
+    // Pladsforbrug: webhotellets kvote i GB (valgfri). Så vises forbruget også i procent af kvoten.
+    'plads' => [
+        'kvote_gb' => 50,
+    ],
+
     // GitHub: opret repository ud fra skabelon, når et nyt projekt oprettes.
     // token: fine-grained personal access token (se vejledning). Del det aldrig.
     'github' => [
