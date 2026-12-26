@@ -5,7 +5,8 @@ declare(strict_types=1);
  * Automatisk deploy fra test (Web/<projekt>) til prod (Prod/<projekt>).
  * Kaldes af projektets GitHub-workflow efter FTP-uploadet:
  *   curl -fsS -X POST --data-urlencode "projekt=<navn>" https://<domæne>/Web/admin/autodeploy.php
- * Kræver filen .auto-prod i projektets rod og en linje i Deploy-tabellen (udeladelserne bruges).
+ * Slås til og fra pr. projekt på admin-siden (projektets Deploy-fane). Kræver en linje i
+ * Deploy-tabellen (udeladelserne bruges).
  * Se deploy_lib.php for, hvorfor kaldet ikke kræver en nøgle.
  */
 
@@ -43,8 +44,15 @@ $testDir = deploy_project_dir($webRoot, $name);
 if ($testDir === null) {
     autodeploy_reply(404, "{$name} findes ikke i Web.");
 }
-if (!autodeploy_enabled($testDir)) {
-    autodeploy_reply(403, "{$name}: automatisk deploy er ikke slået til (filen " . AUTODEPLOY_MARKER . ' mangler i projektets rod).');
+if (!autodeploy_lock()) {
+    autodeploy_reply(500, 'Kunne ikke låse admin-mappen.');
+}
+$state = autodeploy_state_read();
+$state['kald'][$name] = time();       // viser på admin-siden, at workflowet er sat op
+autodeploy_state_write($state);
+if (!autodeploy_enabled($state, $name)) {
+    // Ikke en fejl: projektets workflow skal ikke fejle, fordi det er slået fra.
+    autodeploy_reply(200, "{$name}: automatisk deploy til Prod er slået fra på admin-siden – intet kopieret.");
 }
 $prodDir = deploy_project_dir($prodRoot, $name);
 if ($prodDir === null) {
@@ -57,12 +65,6 @@ if ($syncHash === '') {
     autodeploy_reply(409, "{$name}: " . AUTODEPLOY_SYNC_FILE . ' findes ikke i Web – deploy med FTP-Deploy-Action først.');
 }
 
-$lock = @fopen(autodeploy_state_file() . '.lock', 'c');
-if ($lock === false || !flock($lock, LOCK_EX)) {
-    autodeploy_reply(500, 'Kunne ikke låse admin-mappen.');
-}
-
-$state = autodeploy_state_read();
 if (($state['projekter'][$name]['hash'] ?? '') === $syncHash) {
     autodeploy_reply(200, "{$name}: seneste upload er allerede deployet til Prod.");
 }

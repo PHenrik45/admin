@@ -11,7 +11,7 @@ declare(strict_types=1);
  */
 
 /** Filer der altid er udeladt fra deploy (kan ikke fravælges). */
-const DEPLOY_FORCED_FILES = ['config.php', '.htaccess', '.auto-prod', '.ftp-deploy-sync-state.json'];
+const DEPLOY_FORCED_FILES = ['config.php', '.htaccess', '.ftp-deploy-sync-state.json'];
 
 /** Normaliserer en relativ sti. Returnerer null hvis den er tom eller ugyldig. */
 function deploy_normalize_rel(string $path): ?string
@@ -273,12 +273,11 @@ function deploy_tree(string $base, int $limit, string $rel = '', int $depth = 0,
 
 /*
  * Automatisk deploy til prod.
- * Et projekt slår det til med filen AUTODEPLOY_MARKER i sin rod (i repoet, så den kommer med i test).
+ * Slås til og fra pr. projekt på admin-siden (gemmes i autodeploy-state.php).
  * Projektets GitHub-workflow kalder autodeploy.php efter FTP-uploadet. Kaldet udføres kun, når
  * FTP-Deploy-Actions tilstandsfil er ny og ikke allerede er deployet, så et kald udefra højst
  * kan udløse den kopiering, som et rigtigt upload alligevel skulle give.
  */
-const AUTODEPLOY_MARKER = '.auto-prod';
 const AUTODEPLOY_SYNC_FILE = '.ftp-deploy-sync-state.json';
 const AUTODEPLOY_MAX_AGE = 1800;      // tilstandsfilen skal være ændret inden for 30 min.
 const AUTODEPLOY_LOG_MAX = 50;
@@ -288,14 +287,17 @@ function autodeploy_state_file(): string
     return __DIR__ . '/autodeploy-state.php';
 }
 
-/** ['projekter' => [navn => ['hash' => string, 'tid' => int]], 'log' => [[tid, projekt, status, tekst]]] */
+/**
+ * ['til' => [navn => true], 'kald' => [navn => seneste kald fra workflowet], 'projekter' => [navn => ['hash' => string, 'tid' => int]],
+ *  'log' => [['tid', 'projekt', 'status', 'tekst']]]
+ */
 function autodeploy_state_read(): array
 {
     $data = @include autodeploy_state_file();
     if (!is_array($data)) {
         $data = [];
     }
-    return ['projekter' => (array)($data['projekter'] ?? []), 'log' => (array)($data['log'] ?? [])];
+    return ['til' => (array)($data['til'] ?? []), 'kald' => (array)($data['kald'] ?? []), 'projekter' => (array)($data['projekter'] ?? []), 'log' => (array)($data['log'] ?? [])];
 }
 
 function autodeploy_state_write(array $state): void
@@ -312,9 +314,24 @@ function autodeploy_state_write(array $state): void
     }
 }
 
-function autodeploy_enabled(?string $testDir): bool
+function autodeploy_enabled(array $state, string $project): bool
 {
-    return $testDir !== null && is_file($testDir . '/' . AUTODEPLOY_MARKER);
+    return !empty($state['til'][$project]);
+}
+
+/** Eksklusiv lås på tilstandsfilen (frigives, når anmodningen slutter). Returnerer false ved fejl. */
+function autodeploy_lock(): bool
+{
+    static $handle = null;
+    if ($handle !== null) {
+        return true;
+    }
+    $h = @fopen(autodeploy_state_file() . '.lock', 'c');
+    if ($h === false || !flock($h, LOCK_EX)) {
+        return false;
+    }
+    $handle = $h;
+    return true;
 }
 
 /** Logposter for ét projekt (nyeste først). */
