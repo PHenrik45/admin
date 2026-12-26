@@ -400,15 +400,8 @@ function adgang_dropdown(string $ikon = '', string $klasse = '', ?string $projek
             . '<div class="name">' . adgang_h($b['navn']) . ($b['admin'] ? ' <span class="badge">Admin</span>' : '') . '</div>'
             . '<div class="meta">' . adgang_h($b['email']) . ($b['enhed'] !== '' ? ' · ' . adgang_h($b['enhed']) : '') . '</div></div>';
 
-        // Nummer.
-        $current = null;
-        foreach ($b['numre'] as $n) {
-            if ($n['nummer'] === $b['nummer']) {
-                $current = $n;
-            }
-        }
-        // Nummer: vælger kun når der er flere numre at skifte mellem, ellers blot det viste nummer.
-        if ($b['har_adgang'] && $b['nummer'] !== null) {
+        // Nummer: vises kun, når der er flere numre at skifte mellem.
+        if ($b['har_adgang'] && $b['nummer'] !== null && count($b['numre']) > 1) {
             $html .= '<div class="section"><div class="eyebrow">Viser</div>';
             if (count($b['numre']) > 1) {
                 $hidden = '';
@@ -432,8 +425,6 @@ function adgang_dropdown(string $ikon = '', string $klasse = '', ?string $projek
                         . '<button type="submit">Vis</button></div>';
                 }
                 $html .= '</form>';
-            } elseif ($current !== null) {
-                $html .= '<div class="value">Nr. ' . $current['nummer'] . ($current['beskrivelse'] !== '' ? ' – ' . adgang_h($current['beskrivelse']) : '') . '</div>';
             }
             $html .= '</div>';
         }
