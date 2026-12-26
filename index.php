@@ -989,6 +989,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                     ]);
                 redirect_with_flash($selfUrl, 'ok', "Udeladelser for {$row['Projektnavn']} er gemt.", $pq($row['Projektnavn'], 'deploy'), 'udelad');
 
+            case 'autodeploy_toggle':
+                if ($row === null) {
+                    redirect_with_flash($selfUrl, 'error', 'Linjen findes ikke.');
+                }
+                $name = $row['Projektnavn'];
+                $on = ($_POST['til'] ?? '') === '1';
+                if (!autodeploy_lock()) {
+                    redirect_with_flash($selfUrl, 'error', 'Kunne ikke låse admin-mappen.', $pq($name, 'deploy'), 'autoprod');
+                }
+                $autoState = autodeploy_state_read();
+                if ($on) {
+                    $autoState['til'][$name] = true;
+                } else {
+                    unset($autoState['til'][$name]);
+                }
+                autodeploy_state_write($autoState);
+                if (autodeploy_enabled(autodeploy_state_read(), $name) !== $on) {
+                    redirect_with_flash($selfUrl, 'error', 'Indstillingen kunne ikke gemmes (kan admin-mappen skrives?).', $pq($name, 'deploy'), 'autoprod');
+                }
+                redirect_with_flash($selfUrl, 'ok', "Automatisk deploy til Prod er slået " . ($on ? 'til' : 'fra') . " for {$name}.", $pq($name, 'deploy'), 'autoprod');
+
             case 'deploy_run':
                 if ($row === null) {
                     redirect_with_flash($selfUrl, 'error', 'Linjen findes ikke.');
@@ -1724,6 +1745,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         input[type="checkbox"] { width:17px; height:17px; flex:0 0 auto; }
         button, .button { display:inline-block; border:0; border-radius:8px; padding:10px 16px; background:var(--accent); color:#fff; font:inherit; font-weight:600; cursor:pointer; text-decoration:none; }
         button.secondary, .button.secondary { background:#e9edf3; color:var(--text); }
+        .auto-toggle { display:flex; align-items:center; gap:10px; margin:6px 0 4px; }
         button.danger { background:#fbe9e7; color:#9d241b; }
         button.small, .button.small { padding:5px 10px; font-size:13px; }
         .actions { display:flex; flex-wrap:wrap; align-items:center; gap:9px; margin:14px 0; }
@@ -2213,29 +2235,45 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                 <?php endif; ?>
 
                 <?php
-                $autoTestDir = deploy_project_dir($webRoot, $projectName);
-                $autoOn = autodeploy_enabled($autoTestDir);
-                $autoLog = autodeploy_log_for(autodeploy_state_read(), $projectName);
+                $autoState = autodeploy_state_read();
+                $autoOn = autodeploy_enabled($autoState, $projectName);
+                $autoCalled = (int)($autoState['kald'][$projectName] ?? 0);
+                $autoLog = autodeploy_log_for($autoState, $projectName);
                 $autoUrl = (auth_is_https() ? 'https' : 'http') . '://' . ($_SERVER['HTTP_HOST'] ?? 'DOMÆNE') . rtrim($scriptDir, '/') . '/autodeploy.php';
-                $autoSnippet = "Slå automatisk deploy til Prod til for projektet {$projectName}.\n\n"
+                $autoSnippet = "Gør projektet {$projectName} klar til automatisk deploy til Prod.\n\n"
                     . "Når der pushes til main, uploader GitHub-workflowet projektet til testmiljøet (public_html/Web/{$projectName}/).\n"
                     . "Bagefter skal admin-siden kopiere test til prod (public_html/Prod/{$projectName}/) med projektets udeladelser.\n\n"
-                    . "1. Opret en tom fil ved navn " . AUTODEPLOY_MARKER . " i repoets rod. Den slår automatisk deploy til; slet den for at slå det fra.\n\n"
-                    . "2. Tilføj dette trin sidst i deploy-jobbet i .github/workflows/deploy.yml, efter \"Deploy via FTP\":\n\n"
+                    . "Automatisk deploy slås til og fra på admin-siden, ikke i projektet. Når det er slået fra, svarer admin-siden OK uden at kopiere noget.\n\n"
+                    . "Tilføj dette trin sidst i deploy-jobbet i .github/workflows/deploy.yml, efter \"Deploy via FTP\":\n\n"
                     . "      - name: Deploy til Prod\n"
                     . "        run: curl -fsS --retry 2 -X POST --data-urlencode \"projekt={$projectName}\" {$autoUrl}\n\n"
                     . "Regler:\n"
                     . "- server-dir i FTP-trinnet skal blive ved med at være public_html/Web/{$projectName}/. Upload aldrig direkte til public_html/Prod/ eller en mappe i den.\n"
                     . "- Trinnet skal ikke have nøgler eller secrets. Admin-siden deployer kun, når der lige er uploadet nyt til testmiljøet.\n"
                     . "- Fejler trinnet, fejler workflowet. Svaret fra admin-siden står i loggen.\n"
-                    . "- config.php, .htaccess og " . AUTODEPLOY_MARKER . " kopieres aldrig til prod. Andre udeladelser styres på admin-siden.\n";
+                    . "- config.php og .htaccess kopieres aldrig til prod. Andre udeladelser styres på admin-siden.\n";
                 ?>
                 <h3 id="autoprod" style="margin-top:26px">Automatisk deploy til Prod</h3>
-                <?php if ($autoOn): ?>
-                    <p><span class="badge ok">Slået til</span> Projektet har filen <code><?= h(AUTODEPLOY_MARKER) ?></code>. Når workflowet kalder admin-siden efter et upload til test, kopieres ændringerne til prod med udeladelserne nedenfor.</p>
-                <?php else: ?>
-                    <p><span class="badge">Slået fra</span> Projektet slår det selv til med filen <code><?= h(AUTODEPLOY_MARKER) ?></code> i roden og et trin i sit GitHub-workflow. Giv teksten nedenfor til projektets Claude.</p>
-                <?php endif; ?>
+                <form method="post" class="auto-toggle">
+                    <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                    <input type="hidden" name="action" value="autodeploy_toggle">
+                    <input type="hidden" name="id" value="<?= (int)$projectRow['ID'] ?>">
+                    <input type="hidden" name="til" value="<?= $autoOn ? '0' : '1' ?>">
+                    <span class="badge <?= $autoOn ? 'ok' : '' ?>"><?= $autoOn ? 'Slået til' : 'Slået fra' ?></span>
+                    <button type="submit" class="<?= $autoOn ? 'secondary' : '' ?>"><?= $autoOn ? 'Slå fra' : 'Slå til' ?></button>
+                </form>
+                <p class="muted">
+                    <?php if ($autoOn): ?>
+                        Når projektets workflow har uploadet til test, kopieres ændringerne til prod med udeladelserne nedenfor.
+                    <?php else: ?>
+                        Prod opdateres kun, når du deployer manuelt ovenfor.
+                    <?php endif; ?>
+                    <?php if ($autoCalled > 0): ?>
+                        Workflowet er sat op (seneste kald <?= h(date('d.m.Y H:i', $autoCalled)) ?>).
+                    <?php else: ?>
+                        <strong>Workflowet har endnu ikke kaldt admin-siden.</strong> Giv instruktionen nedenfor til projektets Claude.
+                    <?php endif; ?>
+                </p>
                 <?php if ($autoLog): ?>
                     <ul class="file-list">
                         <?php foreach ($autoLog as $entry): ?>
@@ -2243,8 +2281,6 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                                 <?= h(date('d.m.Y H:i', (int)$entry['tid'])) ?> – <?= h((string)$entry['tekst']) ?></li>
                         <?php endforeach; ?>
                     </ul>
-                <?php elseif ($autoOn): ?>
-                    <p class="muted">Ingen automatiske deploys endnu.</p>
                 <?php endif; ?>
                 <details class="cell-edit" style="margin-top:8px"><summary>Instruktion til projektets Claude</summary>
                     <div class="actions" style="margin-top:6px"><button type="button" class="copy-btn" data-target="autoSnippet">Kopiér til Claude</button></div>
