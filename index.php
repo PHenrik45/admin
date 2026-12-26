@@ -2212,11 +2212,50 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                     </form>
                 <?php endif; ?>
 
+                <?php
+                $autoTestDir = deploy_project_dir($webRoot, $projectName);
+                $autoOn = autodeploy_enabled($autoTestDir);
+                $autoLog = autodeploy_log_for(autodeploy_state_read(), $projectName);
+                $autoUrl = (auth_is_https() ? 'https' : 'http') . '://' . ($_SERVER['HTTP_HOST'] ?? 'DOMÆNE') . rtrim($scriptDir, '/') . '/autodeploy.php';
+                $autoSnippet = "Slå automatisk deploy til Prod til for projektet {$projectName}.\n\n"
+                    . "Når der pushes til main, uploader GitHub-workflowet projektet til testmiljøet (public_html/Web/{$projectName}/).\n"
+                    . "Bagefter skal admin-siden kopiere test til prod (public_html/Prod/{$projectName}/) med projektets udeladelser.\n\n"
+                    . "1. Opret en tom fil ved navn " . AUTODEPLOY_MARKER . " i repoets rod. Den slår automatisk deploy til; slet den for at slå det fra.\n\n"
+                    . "2. Tilføj dette trin sidst i deploy-jobbet i .github/workflows/deploy.yml, efter \"Deploy via FTP\":\n\n"
+                    . "      - name: Deploy til Prod\n"
+                    . "        run: curl -fsS --retry 2 -X POST --data-urlencode \"projekt={$projectName}\" {$autoUrl}\n\n"
+                    . "Regler:\n"
+                    . "- server-dir i FTP-trinnet skal blive ved med at være public_html/Web/{$projectName}/. Upload aldrig direkte til public_html/Prod/ eller en mappe i den.\n"
+                    . "- Trinnet skal ikke have nøgler eller secrets. Admin-siden deployer kun, når der lige er uploadet nyt til testmiljøet.\n"
+                    . "- Fejler trinnet, fejler workflowet. Svaret fra admin-siden står i loggen.\n"
+                    . "- config.php, .htaccess og " . AUTODEPLOY_MARKER . " kopieres aldrig til prod. Andre udeladelser styres på admin-siden.\n";
+                ?>
+                <h3 id="autoprod" style="margin-top:26px">Automatisk deploy til Prod</h3>
+                <?php if ($autoOn): ?>
+                    <p><span class="badge ok">Slået til</span> Projektet har filen <code><?= h(AUTODEPLOY_MARKER) ?></code>. Når workflowet kalder admin-siden efter et upload til test, kopieres ændringerne til prod med udeladelserne nedenfor.</p>
+                <?php else: ?>
+                    <p><span class="badge">Slået fra</span> Projektet slår det selv til med filen <code><?= h(AUTODEPLOY_MARKER) ?></code> i roden og et trin i sit GitHub-workflow. Giv teksten nedenfor til projektets Claude.</p>
+                <?php endif; ?>
+                <?php if ($autoLog): ?>
+                    <ul class="file-list">
+                        <?php foreach ($autoLog as $entry): ?>
+                            <li><span class="badge <?= ($entry['status'] ?? '') === 'ok' ? 'ok' : 'warn' ?>"><?= ($entry['status'] ?? '') === 'ok' ? 'OK' : 'Fejl' ?></span>
+                                <?= h(date('d.m.Y H:i', (int)$entry['tid'])) ?> – <?= h((string)$entry['tekst']) ?></li>
+                        <?php endforeach; ?>
+                    </ul>
+                <?php elseif ($autoOn): ?>
+                    <p class="muted">Ingen automatiske deploys endnu.</p>
+                <?php endif; ?>
+                <details class="cell-edit" style="margin-top:8px"><summary>Instruktion til projektets Claude</summary>
+                    <div class="actions" style="margin-top:6px"><button type="button" class="copy-btn" data-target="autoSnippet">Kopiér til Claude</button></div>
+                    <textarea id="autoSnippet" readonly spellcheck="false" style="min-height:300px; margin-top:6px"><?= h($autoSnippet) ?></textarea>
+                </details>
+
                 <h3 id="udelad" style="margin-top:26px">Udeladelser</h3>
                 <form method="post">
                     <p class="muted">
                         Markér filer og foldere, der ikke skal kopieres til produktion. En markeret folder udelader alt indhold.
-                        <?= h(implode(' og ', DEPLOY_FORCED_FILES)) ?> i projektets rod er altid udeladt.
+                        <?= h(implode(', ', array_slice(DEPLOY_FORCED_FILES, 0, -1)) . ' og ' . DEPLOY_FORCED_FILES[count(DEPLOY_FORCED_FILES) - 1]) ?> i projektets rod er altid udeladt.
                     </p>
                     <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
                     <input type="hidden" name="action" value="deploy_save_excludes">

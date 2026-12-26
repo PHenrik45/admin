@@ -17,3 +17,7 @@ Thumbs.db
 
 # Beregnet pladsforbrug (genereres på serveren)
 plads-cache.php
+
+# Automatisk deploy (genereres på serveren)
+autodeploy-state.php
+autodeploy-state.php.lock

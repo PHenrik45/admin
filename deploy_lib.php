@@ -11,7 +11,7 @@ declare(strict_types=1);
  */
 
 /** Filer der altid er udeladt fra deploy (kan ikke fravælges). */
-const DEPLOY_FORCED_FILES = ['config.php', '.htaccess'];
+const DEPLOY_FORCED_FILES = ['config.php', '.htaccess', '.auto-prod', '.ftp-deploy-sync-state.json'];
 
 /** Normaliserer en relativ sti. Returnerer null hvis den er tom eller ugyldig. */
 function deploy_normalize_rel(string $path): ?string
@@ -267,6 +267,67 @@ function deploy_tree(string $base, int $limit, string $rel = '', int $depth = 0,
         }
         $childRel = $rel === '' ? $name : $rel . '/' . $name;
         $out[] = ['rel' => $childRel, 'name' => $name, 'dir' => false, 'depth' => $depth];
+    }
+    return $out;
+}
+
+/*
+ * Automatisk deploy til prod.
+ * Et projekt slår det til med filen AUTODEPLOY_MARKER i sin rod (i repoet, så den kommer med i test).
+ * Projektets GitHub-workflow kalder autodeploy.php efter FTP-uploadet. Kaldet udføres kun, når
+ * FTP-Deploy-Actions tilstandsfil er ny og ikke allerede er deployet, så et kald udefra højst
+ * kan udløse den kopiering, som et rigtigt upload alligevel skulle give.
+ */
+const AUTODEPLOY_MARKER = '.auto-prod';
+const AUTODEPLOY_SYNC_FILE = '.ftp-deploy-sync-state.json';
+const AUTODEPLOY_MAX_AGE = 1800;      // tilstandsfilen skal være ændret inden for 30 min.
+const AUTODEPLOY_LOG_MAX = 50;
+
+function autodeploy_state_file(): string
+{
+    return __DIR__ . '/autodeploy-state.php';
+}
+
+/** ['projekter' => [navn => ['hash' => string, 'tid' => int]], 'log' => [[tid, projekt, status, tekst]]] */
+function autodeploy_state_read(): array
+{
+    $data = @include autodeploy_state_file();
+    if (!is_array($data)) {
+        $data = [];
+    }
+    return ['projekter' => (array)($data['projekter'] ?? []), 'log' => (array)($data['log'] ?? [])];
+}
+
+function autodeploy_state_write(array $state): void
+{
+    $state['log'] = array_slice($state['log'], 0, AUTODEPLOY_LOG_MAX);
+    $file = autodeploy_state_file();
+    $tmp = $file . '.' . bin2hex(random_bytes(4)) . '.tmp';
+    if (@file_put_contents($tmp, "<?php\nreturn " . var_export($state, true) . ";\n") === false || !@rename($tmp, $file)) {
+        @unlink($tmp);
+        return;
+    }
+    if (function_exists('opcache_invalidate')) {
+        @opcache_invalidate($file, true);
+    }
+}
+
+function autodeploy_enabled(?string $testDir): bool
+{
+    return $testDir !== null && is_file($testDir . '/' . AUTODEPLOY_MARKER);
+}
+
+/** Logposter for ét projekt (nyeste først). */
+function autodeploy_log_for(array $state, string $project, int $limit = 5): array
+{
+    $out = [];
+    foreach ($state['log'] as $entry) {
+        if (($entry['projekt'] ?? '') === $project) {
+            $out[] = $entry;
+            if (count($out) >= $limit) {
+                break;
+            }
+        }
     }
     return $out;
 }
