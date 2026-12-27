@@ -2270,10 +2270,14 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                     <?php endif; ?>
                     <?php if ($autoCalled > 0): ?>
                         Workflowet er sat op (seneste kald <?= h(date('d.m.Y H:i', $autoCalled)) ?>).
-                    <?php else: ?>
-                        <strong>Workflowet har endnu ikke kaldt admin-siden.</strong> Giv instruktionen nedenfor til projektets Claude.
+                    <?php elseif (!$autoOn): ?>
+                        Projektets workflow har endnu ikke kaldt admin-siden.
                     <?php endif; ?>
                 </p>
+                <?php if ($autoCalled === 0): ?>
+                    <div class="<?= $autoOn ? 'error' : 'muted' ?>"><?= $autoOn ? '<strong>Virker ikke endnu:</strong> ' : '' ?>Projektets GitHub-workflow kalder ikke admin-siden, så der sker intet automatisk, selv om det er slået til her.
+                        Giv instruktionen nedenfor til projektets Claude, så den tilføjer trinnet "Deploy til Prod" i workflowet.</div>
+                <?php endif; ?>
                 <?php if ($autoLog): ?>
                     <ul class="file-list">
                         <?php foreach ($autoLog as $entry): ?>
@@ -2282,7 +2286,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                         <?php endforeach; ?>
                     </ul>
                 <?php endif; ?>
-                <details class="cell-edit" style="margin-top:8px"><summary>Instruktion til projektets Claude</summary>
+                <details class="cell-edit" style="margin-top:8px"<?= $autoCalled === 0 ? ' open' : '' ?>><summary>Instruktion til projektets Claude</summary>
                     <div class="actions" style="margin-top:6px"><button type="button" class="copy-btn" data-target="autoSnippet">Kopiér til Claude</button></div>
                     <textarea id="autoSnippet" readonly spellcheck="false" style="min-height:300px; margin-top:6px"><?= h($autoSnippet) ?></textarea>
                 </details>
