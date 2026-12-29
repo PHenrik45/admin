@@ -339,7 +339,14 @@ function tegnGraf(krop, d) {
     svg.setAttribute('preserveAspectRatio', 'none');
     if (pts.length) {
         const ys = pts.map(p => p.y);
-        let min = d.min ?? Math.min(...ys, 0), max = d.max ?? Math.max(...ys);
+        // Søjler starter ved 0; en kurve følger sine egne værdier (med lidt luft), så udsving kan ses.
+        let min, max;
+        if (d.form === 'soejler') {
+            min = d.min ?? Math.min(...ys, 0); max = d.max ?? Math.max(...ys);
+        } else {
+            const luft = Math.max((Math.max(...ys) - Math.min(...ys)) * 0.15, 0.5);
+            min = d.min ?? Math.min(...ys) - luft; max = d.max ?? Math.max(...ys) + luft;
+        }
         if (max === min) max = min + 1;
         const Y = y => 38 - (y - min) / (max - min) * 36;
         const farve = getComputedStyle(document.documentElement).getPropertyValue('--' + (d.status === 'neutral' ? 'neutral' : d.status)).trim();
