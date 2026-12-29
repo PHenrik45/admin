@@ -20,7 +20,7 @@ declare(strict_types=1);
  *   ]);
  *
  * Data pr. type (alle felter er valgfri, undtagen dem der er markeret med *):
- *   tal:   vaerdi*, enhed, tekst, status, ikon, detaljer => [['tekst'* => '08:36', 'ikon' => 'solopgang'], …] (højst 4, vises nederst)
+ *   tal:   vaerdi*, enhed, tekst, status, ikon, detaljer => [['tekst'* => '08:36', 'ikon' => 'solopgang', 'status' => …], …] (højst 4, vises nederst; status farver ikonet)
  *   liste: linjer* => [[tekst*, vaerdi, status, ikon], …]  (højst 8 linjer)
  *   graf:  én serie:      punkter* => [[x* (etiket), y* (tal)], …], form ('linje' | 'soejler'), min, max
  *          flere serier:  x* => [etiket, …], serier* => [[
@@ -106,7 +106,7 @@ function dashboard_normaliser(string $type, array $d): array
             $detaljer = [];
             foreach (array_slice(array_values(is_array($d['detaljer'] ?? null) ? $d['detaljer'] : []), 0, 4) as $dt) {
                 if (is_array($dt) && trim(dashboard_tekst($dt['tekst'] ?? '')) !== '') {
-                    $detaljer[] = ['tekst' => dashboard_kort(dashboard_tekst($dt['tekst']), 40), 'ikon' => dashboard_ikon($dt['ikon'] ?? null)];
+                    $detaljer[] = ['tekst' => dashboard_kort(dashboard_tekst($dt['tekst']), 40), 'ikon' => dashboard_ikon($dt['ikon'] ?? null), 'status' => dashboard_status($dt['status'] ?? null)];
                 }
             }
             return ['vaerdi' => $tekstfelt('vaerdi'), 'enhed' => $tekstfelt('enhed'), 'tekst' => $tekstfelt('tekst'), 'status' => dashboard_status($d['status'] ?? null), 'ikon' => dashboard_ikon($d['ikon'] ?? null), 'detaljer' => $detaljer];

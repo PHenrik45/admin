@@ -2992,7 +2992,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                 . "    ],\n"
                 . "]);\n\n"
                 . "Data pr. type (* = krævet):\n"
-                . "- tal:   vaerdi*, enhed, tekst, status, ikon, detaljer => [['tekst' => '08:36'*, 'ikon' => 'solopgang'], …] (højst 4 små felter nederst)\n"
+                . "- tal:   vaerdi*, enhed, tekst, status, ikon, detaljer => [['tekst' => '08:36'*, 'ikon' => 'solopgang', 'status' => …], …] (højst 4 små felter nederst; status farver ikonet)\n"
                 . "- liste: linjer* => [['tekst' => …*, 'vaerdi' => …, 'status' => …, 'ikon' => …], …] (højst 8 linjer)\n"
                 . "- graf, én serie: punkter* => [['x' => etiket*, 'y' => tal*], …], form ('linje' eller 'soejler'), min, max, markering (index for \"nu\"), vaerdi, enhed, tekst, status, ikon, akser (true: tal på y-aksen)\n"
                 . "- graf, flere serier (fx temperaturkurve med nedbørssøjler): x* => [etiket, …], xenhed (fx 'kl.'), markering, vaerdi, tekst, status, ikon,\n"

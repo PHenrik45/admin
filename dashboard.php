@@ -347,7 +347,7 @@ function tegnTal(krop, d) {
     if (d.tekst) krop.append(el('div', 'under', d.tekst));
     if (d.detaljer?.length) {
         const r = el('div', 'detaljer');
-        for (const dt of d.detaljer) r.append(medIkon(el('span', 'detalje', dt.tekst), dt.ikon));
+        for (const dt of d.detaljer) r.append(medIkon(el('span', 'detalje', dt.tekst), dt.ikon, dt.status));
         krop.append(r);
     }
 }
