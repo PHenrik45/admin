@@ -224,8 +224,22 @@ body.nat { filter:brightness(.35); }
 .graf { flex:1; min-height:60px; display:flex; flex-direction:column; }
 .graf .top { display:flex; align-items:baseline; gap:10px; }
 .graf .top .vaerdi { font-size:clamp(26px, 3.4vw, 44px); }
-.graf svg { flex:1; width:100%; min-height:0; margin-top:6px; overflow:visible; }
-.graf .akse { display:flex; justify-content:space-between; font-size:12px; color:var(--svag); margin-top:2px; }
+.graf .forklaring { display:flex; flex-wrap:wrap; gap:4px 16px; font-size:13px; color:var(--svag); margin-top:4px; }
+.graf .forklaring .serie { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
+.graf .forklaring b { color:var(--tekst); font-weight:600; }
+.graf .stregprik { width:14px; height:3px; border-radius:2px; display:inline-block; }
+.graf .feltprik { width:10px; height:10px; border-radius:2px; display:inline-block; }
+.graf .plot { flex:1; min-height:0; display:grid; grid-template-columns:auto 1fr auto; grid-template-rows:auto 1fr auto; margin-top:6px; }
+.graf .plot:not(.med-akser) { grid-template-rows:1fr auto; }
+.graf .flade { position:relative; min-height:0; }
+.graf .flade svg { position:absolute; inset:0; width:100%; height:100%; overflow:visible; }
+.graf .yakse { position:relative; font-size:11px; color:var(--svag); font-variant-numeric:tabular-nums; }
+.graf .yakse span { position:absolute; transform:translateY(-50%); white-space:nowrap; line-height:1; }
+.graf .yakse.venstre span { right:6px; } .graf .yakse.hoejre span { left:6px; }
+.graf .yakse .maal { position:static; visibility:hidden; display:block; height:0; padding:0 6px; transform:none; }
+.graf .yenhed { font-size:11px; color:var(--svag); padding-bottom:6px; white-space:nowrap; }
+.graf .yenhed.hoejre { text-align:right; }
+.graf .akse { display:flex; justify-content:space-between; font-size:12px; color:var(--svag); margin-top:3px; }
 .ikon { width:1em; height:1em; flex:none; stroke:currentColor; fill:none; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
 .vaerdi .ikon { width:.78em; height:.78em; margin-right:.18em; vertical-align:-.04em; color:var(--svag); }
 .tekststor .ikon { width:1.15em; height:1.15em; margin-right:.3em; vertical-align:-.2em; color:var(--svag); }
@@ -349,6 +363,24 @@ function tegnTekst(krop, d) {
     krop.append(medIkon(el('div', 'tekststor', d.tekst), d.ikon, d.status));
     if (d.undertekst) krop.append(el('div', 'under', d.undertekst));
 }
+const FARVER = { blaa:'#4f8cff', orange:'#f2994a', groen:'#3fb950', gul:'#e3a008', roed:'#f85149', lilla:'#a78bfa', cyan:'#22c3d6', graa:'#97a0b0' };
+const STANDARDFARVER = ['blaa', 'orange', 'lilla', 'cyan'];
+const fmtTal = v => v.toLocaleString('da-DK', { maximumFractionDigits: 2 });
+
+/* Pæn akseinddeling: n lige store trin (1, 2, 2,5 eller 5 · 10^k), der dækker [min, max]. */
+function skala(min, max, n) {
+    if (!(max > min)) { max = min + 1; min -= 1; }
+    let trin = Math.pow(10, Math.floor(Math.log10((max - min) / n)));
+    for (let forsoeg = 0; forsoeg < 20; forsoeg++) {
+        for (const f of [1, 2, 2.5, 5]) {
+            const t = trin * f, lo = Math.floor(min / t + 1e-9) * t;
+            if (lo + n * t >= max - 1e-9) return { lo, hi: lo + n * t, trin: t };
+        }
+        trin *= 10;
+    }
+    return { lo: min, hi: max, trin: (max - min) / n };
+}
+
 function tegnGraf(krop, d) {
     const g = el('div', 'graf');
     if (d.vaerdi || d.tekst) {
@@ -357,61 +389,119 @@ function tegnGraf(krop, d) {
         if (d.tekst) top.append(el('div', 'under', d.tekst));
         g.append(top);
     }
-    const pts = d.punkter;
+    const n = d.x.length, serier = d.serier.filter(sr => sr.vaerdier.some(v => v !== null));
+    const statusFarve = getComputedStyle(document.documentElement).getPropertyValue('--' + (d.status === 'neutral' ? 'neutral' : d.status)).trim();
+    serier.forEach((sr, i) => { sr.hex = FARVER[sr.farve] || (d.serier.length === 1 ? statusFarve : FARVER[STANDARDFARVER[i % 4]]); });
+
+    // Forklaring: navn og værdi pr. serie
+    if (serier.length > 1 || serier.some(sr => sr.navn)) {
+        const fk = el('div', 'forklaring');
+        for (const sr of serier) {
+            const v = sr.vaerdi ?? (d.markering !== undefined && sr.vaerdier[d.markering] !== null ? fmtTal(sr.vaerdier[d.markering]) + (sr.enhed ? ' ' + sr.enhed : '') : '');
+            const del = el('span', 'serie');
+            const prik = el('i', sr.form === 'soejler' ? 'feltprik' : 'stregprik'); prik.style.background = sr.hex;
+            del.append(prik, el('span', '', sr.navn));
+            if (v) del.append(el('b', '', v));
+            fk.append(del);
+        }
+        g.append(fk);
+    }
+
+    // Akser: hver side samler sine serier; søjler starter altid ved 0
+    const TRIN = 4, akser = {};
+    for (const side of ['venstre', 'hoejre']) {
+        const ss = serier.filter(sr => sr.akse === side);
+        if (!ss.length) continue;
+        const vs = ss.flatMap(sr => sr.vaerdier.filter(v => v !== null));
+        const harSoejler = ss.some(sr => sr.form === 'soejler');
+        let min = Math.min(...vs), max = Math.max(...vs);
+        if (harSoejler) { min = Math.min(min, 0); max = Math.max(max, 0); }
+        const fastMin = ss.map(sr => sr.min).find(v => v !== undefined), fastMax = ss.map(sr => sr.max).find(v => v !== undefined);
+        if (fastMin !== undefined) min = fastMin;
+        if (fastMax !== undefined) max = fastMax;
+        let sk;
+        if (d.akser) sk = skala(min, max, TRIN);
+        else if (harSoejler) sk = { lo: min, hi: max > min ? max : min + 1 };
+        else {
+            const luft = Math.max((max - min) * 0.15, 0.5);
+            sk = { lo: fastMin ?? min - luft, hi: fastMax ?? max + luft };
+        }
+        sk.enhed = ss.find(sr => sr.enhed)?.enhed || '';
+        akser[side] = sk;
+    }
+
     const NS = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(NS, 'svg');
-    svg.setAttribute('viewBox', '0 0 100 40');
+    svg.setAttribute('viewBox', '0 0 100 100');
     svg.setAttribute('preserveAspectRatio', 'none');
-    if (pts.length) {
-        const ys = pts.map(p => p.y);
-        // Søjler starter ved 0; en kurve følger sine egne værdier (med lidt luft), så udsving kan ses.
-        let min, max;
-        if (d.form === 'soejler') {
-            min = d.min ?? Math.min(...ys, 0); max = d.max ?? Math.max(...ys);
-        } else {
-            const luft = Math.max((Math.max(...ys) - Math.min(...ys)) * 0.15, 0.5);
-            min = d.min ?? Math.min(...ys) - luft; max = d.max ?? Math.max(...ys) + luft;
+    const kant = d.akser ? 0 : 2;
+    const Y = (sk, v) => 100 - kant - (v - sk.lo) / (sk.hi - sk.lo) * (100 - 2 * kant);
+    const mk = (navn, attr) => { const e = document.createElementNS(NS, navn); for (const k in attr) e.setAttribute(k, attr[k]); return e; };
+
+    if (d.akser) {
+        for (let i = 0; i <= TRIN; i++) {
+            const y = (i / TRIN * 100).toFixed(2);
+            svg.append(mk('line', { x1: 0, x2: 100, y1: y, y2: y, stroke: '#e9ecf2', 'stroke-opacity': i === TRIN ? '.25' : '.08', 'stroke-width': 1, 'vector-effect': 'non-scaling-stroke' }));
         }
-        if (max === min) max = min + 1;
-        const Y = y => 38 - (y - min) / (max - min) * 36;
-        const farve = getComputedStyle(document.documentElement).getPropertyValue('--' + (d.status === 'neutral' ? 'neutral' : d.status)).trim();
-        if (d.form === 'soejler') {
-            const w = 100 / pts.length;
-            pts.forEach((p, i) => {
-                const r = document.createElementNS(NS, 'rect');
-                const y = Y(Math.max(p.y, min)), y0 = Y(Math.max(min, 0));
-                r.setAttribute('x', (i * w + w * .12).toFixed(2)); r.setAttribute('width', (w * .76).toFixed(2));
-                r.setAttribute('y', Math.min(y, y0).toFixed(2)); r.setAttribute('height', Math.max(.4, Math.abs(y0 - y)).toFixed(2));
-                r.setAttribute('fill', farve); r.setAttribute('opacity', i === d.markering ? '1' : (d.markering !== undefined ? '.45' : '.85'));
-                r.setAttribute('rx', '.6');
-                svg.append(r);
-            });
-        } else {
-            const X = i => pts.length === 1 ? 50 : i / (pts.length - 1) * 100;
-            const linje = pts.map((p, i) => X(i).toFixed(2) + ',' + Y(p.y).toFixed(2)).join(' ');
-            const flade = document.createElementNS(NS, 'polygon');
-            flade.setAttribute('points', '0,38 ' + linje + ' 100,38'); flade.setAttribute('fill', farve); flade.setAttribute('opacity', '.15');
-            const pl = document.createElementNS(NS, 'polyline');
-            pl.setAttribute('points', linje); pl.setAttribute('fill', 'none'); pl.setAttribute('stroke', farve);
-            pl.setAttribute('stroke-width', '2'); pl.setAttribute('vector-effect', 'non-scaling-stroke'); pl.setAttribute('stroke-linejoin', 'round');
-            svg.append(flade, pl);
-            if (d.markering !== undefined && pts[d.markering]) {
-                const m = document.createElementNS(NS, 'line');
-                const x = X(d.markering).toFixed(2);
-                m.setAttribute('x1', x); m.setAttribute('x2', x); m.setAttribute('y1', '0'); m.setAttribute('y2', '40');
-                m.setAttribute('stroke', '#e9ecf2'); m.setAttribute('stroke-opacity', '.5'); m.setAttribute('stroke-width', '1'); m.setAttribute('vector-effect', 'non-scaling-stroke');
-                m.setAttribute('stroke-dasharray', '3 3');
-                svg.append(m);
+    }
+    const soejler = serier.filter(sr => sr.form === 'soejler');
+    const w = n ? 100 / n : 100;
+    const X = soejler.length ? (i => (i + .5) * w) : (i => n === 1 ? 50 : i / (n - 1) * 100);
+    soejler.forEach((sr, si) => {
+        const sk = akser[sr.akse], bw = w * .76 / soejler.length;
+        const y0 = Y(sk, Math.min(Math.max(0, sk.lo), sk.hi));
+        sr.vaerdier.forEach((v, i) => {
+            if (v === null || v === 0) return;
+            const y = Y(sk, Math.min(Math.max(v, sk.lo), sk.hi));
+            svg.append(mk('rect', {
+                x: (i * w + w * .12 + si * bw).toFixed(2), width: bw.toFixed(2), rx: '.6',
+                y: Math.min(y, y0).toFixed(2), height: Math.max(.4, Math.abs(y0 - y)).toFixed(2), fill: sr.hex,
+                opacity: i === d.markering ? '1' : (d.markering !== undefined ? '.45' : '.85'),
+            }));
+        });
+    });
+    for (const sr of serier.filter(sr => sr.form === 'linje')) {
+        const sk = akser[sr.akse];
+        // Kurven brydes, hvor der mangler værdier
+        const stykker = [[]];
+        sr.vaerdier.forEach((v, i) => { if (v === null) { if (stykker.at(-1).length) stykker.push([]); } else stykker.at(-1).push(X(i).toFixed(2) + ',' + Y(sk, v).toFixed(2)); });
+        for (const st of stykker.filter(st => st.length)) {
+            if (serier.length === 1 && !soejler.length) {
+                const bund = Y(sk, sk.lo).toFixed(2);
+                svg.append(mk('polygon', { points: st[0].split(',')[0] + ',' + bund + ' ' + st.join(' ') + ' ' + st.at(-1).split(',')[0] + ',' + bund, fill: sr.hex, opacity: '.15' }));
             }
+            if (st.length === 1) st.push(st[0]);
+            svg.append(mk('polyline', { points: st.join(' '), fill: 'none', stroke: sr.hex, 'stroke-width': 2.5, 'vector-effect': 'non-scaling-stroke', 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
         }
     }
-    g.append(svg);
-    if (pts.length > 1) {
-        const akse = el('div', 'akse');
-        const midt = pts[Math.floor((pts.length - 1) / 2)];
-        akse.append(el('span', '', pts[0].x), el('span', '', midt.x), el('span', '', pts[pts.length - 1].x));
-        g.append(akse);
+    if (d.markering !== undefined && (serier.some(sr => sr.form === 'linje') || serier.length > 1)) {
+        const x = X(d.markering).toFixed(2);
+        svg.append(mk('line', { x1: x, x2: x, y1: 0, y2: 100, stroke: '#e9ecf2', 'stroke-opacity': '.5', 'stroke-width': 1, 'vector-effect': 'non-scaling-stroke', 'stroke-dasharray': '3 3' }));
     }
+
+    // Gitter: enheder øverst, tal i siderne, x-etiketter nederst
+    const plot = el('div', 'plot' + (d.akser ? ' med-akser' : ''));
+    const akseKolonne = side => {
+        const sk = akser[side], k = el('div', 'yakse ' + side);
+        if (!d.akser || !sk) return k;
+        const etiketter = [];
+        for (let i = 0; i <= TRIN; i++) etiketter.push(fmtTal(Math.round((sk.lo + i * (sk.hi - sk.lo) / TRIN) * 1e6) / 1e6));
+        etiketter.forEach((t, i) => { const e = el('span', '', t); e.style.top = (100 - i / TRIN * 100) + '%'; k.append(e); });
+        k.append(el('span', 'maal', etiketter.reduce((a, b) => b.length > a.length ? b : a, '')));
+        return k;
+    };
+    if (d.akser) {
+        plot.append(el('div', 'yenhed venstre', akser.venstre?.enhed || ''), el('div'), el('div', 'yenhed hoejre', akser.hoejre?.enhed || ''));
+    }
+    const flade = el('div', 'flade'); flade.append(svg);
+    plot.append(akseKolonne('venstre'), flade, akseKolonne('hoejre'));
+    if (n > 1) {
+        const xa = el('div', 'akse');
+        const midt = Math.floor((n - 1) / 2);
+        xa.append(el('span', '', d.x[0]), el('span', '', d.x[midt]), el('span', '', d.x[n - 1] + (d.xenhed ? ' ' + d.xenhed : '')));
+        plot.append(el('div'), xa, el('div'));
+    }
+    g.append(plot);
     krop.append(g);
 }
 const TEGN = { tal: tegnTal, liste: tegnListe, graf: tegnGraf, tekst: tegnTekst };
