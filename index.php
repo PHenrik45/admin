@@ -9,6 +9,7 @@ require_once __DIR__ . '/config_lib.php';
 require_once __DIR__ . '/config_tree_lib.php';
 require_once __DIR__ . '/auth_lib.php';
 require_once __DIR__ . '/plads_lib.php';
+require_once __DIR__ . '/dashboard_ikoner.php';
 
 function h(string $value): string
 {
@@ -990,6 +991,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_string($action) && $action !== '
                     ]);
                 redirect_with_flash($selfUrl, 'ok', "Udeladelser for {$row['Projektnavn']} er gemt.", $pq($row['Projektnavn'], 'deploy'), 'udelad');
 
+            case 'ikon_godkend':
+            case 'ikon_fjern':
+                $ikonProjekt = is_string($_POST['projekt'] ?? null) ? $_POST['projekt'] : '';
+                $ikonNavn = is_string($_POST['ikon'] ?? null) ? $_POST['ikon'] : '';
+                $ikonWeb = deploy_project_dir($webRoot, $ikonProjekt);
+                $ikonProd = deploy_project_dir($prodRoot, $ikonProjekt);
+                if (!$isVisibleSite($ikonProjekt) || ($ikonWeb === null && $ikonProd === null) || !dashboard_ikon_navn_ok($ikonNavn)) {
+                    redirect_with_flash($selfUrl, 'error', 'Ukendt projekt eller ikon.');
+                }
+                $ikonBack = $pq($ikonProjekt, 'dashboard');
+                $ekstra = dashboard_ikoner_ekstra();
+                if ($action === 'ikon_fjern') {
+                    unset($ekstra[$ikonNavn]);
+                    if (!dashboard_ikoner_ekstra_gem($ekstra)) {
+                        redirect_with_flash($selfUrl, 'error', 'Kunne ikke gemme ikonsættet (kan admin-mappen skrives?).', $ikonBack, 'ikoner');
+                    }
+                    redirect_with_flash($selfUrl, 'ok', "Ikonet {$ikonNavn} er fjernet fra sættet.", $ikonBack, 'ikoner');
+                }
+                $forslag = dashboard_ikon_forslag(array_filter(['test' => $ikonWeb, 'prod' => $ikonProd]))[$ikonNavn] ?? null;
+                if ($forslag === null) {
+                    redirect_with_flash($selfUrl, 'error', "Projektet foreslår ikke længere {$ikonNavn}.", $ikonBack, 'ikoner');
+                }
+                if (isset(dashboard_ikoner_grund()[$ikonNavn])) {
+                    redirect_with_flash($selfUrl, 'error', "Navnet {$ikonNavn} bruges allerede i grundsættet. Projektet skal vælge et andet navn.", $ikonBack, 'ikoner');
+                }
+                $ekstra[$ikonNavn] = [$forslag['beskrivelse'], $forslag['svg'], $ikonProjekt, time()];
+                if (!dashboard_ikoner_ekstra_gem($ekstra)) {
+                    redirect_with_flash($selfUrl, 'error', 'Kunne ikke gemme ikonsættet (kan admin-mappen skrives?).', $ikonBack, 'ikoner');
+                }
+                redirect_with_flash($selfUrl, 'ok', "Ikonet {$ikonNavn} er føjet til det fælles sæt.", $ikonBack, 'ikoner');
+
             case 'autodeploy_toggle':
                 if ($row === null) {
                     redirect_with_flash($selfUrl, 'error', 'Linjen findes ikke.');
@@ -1746,6 +1778,12 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
         input[type="checkbox"] { width:17px; height:17px; flex:0 0 auto; }
         button, .button { display:inline-block; border:0; border-radius:8px; padding:10px 16px; background:var(--accent); color:#fff; font:inherit; font-weight:600; cursor:pointer; text-decoration:none; }
         button.secondary, .button.secondary { background:#e9edf3; color:var(--text); }
+        .ikon-galleri { display:grid; grid-template-columns:repeat(auto-fill, minmax(120px, 1fr)); gap:8px; }
+        .ikon-galleri { align-items:start; }
+        .ikon-kort { display:flex; flex-direction:column; align-items:center; gap:6px; padding:12px 6px; border:1px solid var(--line, #e3e7ee); border-radius:10px; text-align:center; font-size:12px; }
+        .ikon-kort code { font-size:12px; }
+        .ikon-vis svg { vertical-align:middle; }
+        .ikon-tabel td { vertical-align:middle; }
         .auto-toggle { display:flex; align-items:center; gap:10px; margin:6px 0 4px; }
         button.danger { background:#fbe9e7; color:#9d241b; }
         button.small, .button.small { padding:5px 10px; font-size:13px; }
@@ -2156,6 +2194,15 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                     $tabBadge = (string)count($pStatus['changes']);
                 } elseif ($tabKey === 'config' && $cfgCompare !== null && $cfgCompare['diffCount'] > 0) {
                     $tabBadge = (string)$cfgCompare['diffCount'];
+                } elseif ($tabKey === 'dashboard') {
+                    $nyeIkoner = 0;
+                    $saet = dashboard_ikoner();
+                    foreach (dashboard_ikon_forslag(array_filter(['test' => deploy_project_dir($webRoot, $projectName), 'prod' => deploy_project_dir($prodRoot, $projectName)])) as $fNavn => $f) {
+                        if (!isset($saet[$fNavn]) || ($saet[$fNavn]['ekstra'] && $saet[$fNavn]['svg'] !== $f['svg'])) {
+                            $nyeIkoner++;
+                        }
+                    }
+                    $tabBadge = $nyeIkoner > 0 ? (string)$nyeIkoner : '';
                 }
                 ?>
                 <a class="tab <?= $tabKey === $projectTab ? 'active' : '' ?>" href="<?= h($tabUrl($tabKey)) ?>">
@@ -2915,6 +2962,16 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             <?php
             $dbWeb = is_file($webRoot . DIRECTORY_SEPARATOR . $projectName . '/dashboard.php');
             $dbProd = is_file($prodRoot . DIRECTORY_SEPARATOR . $projectName . '/dashboard.php');
+            $alleIkoner = dashboard_ikoner();
+            $ikonListe = '';
+            foreach ($alleIkoner as $iNavn => $i) {
+                $ikonListe .= "- {$iNavn}: {$i['beskrivelse']}\n";
+            }
+            $ikonListe = rtrim($ikonListe);
+            $ikonForslag = dashboard_ikon_forslag(array_filter([
+                'test' => deploy_project_dir($webRoot, $projectName),
+                'prod' => deploy_project_dir($prodRoot, $projectName),
+            ]));
             $dashSnippet = "Lav fliser til det fælles dashboard for projektet {$projectName}.\n\n"
                 . "Dashboardet (admin/dashboard.php) vises fx på en tablet, der altid er tændt. Admin-siden tegner fliserne; projektet leverer kun indholdet.\n"
                 . "Opret filen dashboard.php i projektets rod:\n\n"
@@ -2928,17 +2985,29 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                 . "        'str'      => '1x1',      // standardstørrelse: 1x1 | 2x1 | 1x2 | 2x2 (bredde x højde)\n"
                 . "        'interval' => 300,        // sekunder mellem opdateringer (mindst 15)\n"
                 . "        'adgang'   => false,      // true: kun for enheder med adgang til projektet\n"
+                . "        'ikon'     => 'temperatur', // valgfrit ikon foran titlen\n"
                 . "        'data'     => function (?array \$bruger): array {   // \$bruger = adgang_bruger(), null for ukendt enhed\n"
-                . "            return ['vaerdi' => 21.5, 'enhed' => '°C', 'tekst' => 'Stuen', 'status' => 'ok'];\n"
+                . "            return ['vaerdi' => 21.5, 'enhed' => '°C', 'tekst' => 'Stuen', 'status' => 'ok', 'ikon' => 'temperatur'];\n"
                 . "        },\n"
                 . "    ],\n"
                 . "]);\n\n"
                 . "Data pr. type (* = krævet):\n"
-                . "- tal:   vaerdi*, enhed, tekst, status\n"
-                . "- liste: linjer* => [['tekst' => …*, 'vaerdi' => …, 'status' => …], …] (højst 8 linjer)\n"
-                . "- graf:  punkter* => [['x' => etiket*, 'y' => tal*], …], form ('linje' eller 'soejler'), markering (index for \"nu\"), vaerdi, enhed, tekst, status, min, max\n"
-                . "- tekst: tekst*, undertekst, status\n"
+                . "- tal:   vaerdi*, enhed, tekst, status, ikon\n"
+                . "- liste: linjer* => [['tekst' => …*, 'vaerdi' => …, 'status' => …, 'ikon' => …], …] (højst 8 linjer)\n"
+                . "- graf:  punkter* => [['x' => etiket*, 'y' => tal*], …], form ('linje' eller 'soejler'), markering (index for \"nu\"), vaerdi, enhed, tekst, status, min, max, ikon\n"
+                . "- tekst: tekst*, undertekst, status, ikon\n"
                 . "status: 'ok' (grøn), 'advarsel' (gul), 'fejl' (rød) eller 'neutral'. Tal formateres automatisk med dansk komma.\n\n"
+                . "Ikoner: angiv kun et navn fra det fælles ikonsæt; dashboardet tegner ikonet i samme stil på alle fliser og farver det efter status.\n"
+                . "Ikonet står foran værdien (tal, graf), teksten (tekst) eller linjen (liste); 'ikon' i flisens definition står foran titlen.\n"
+                . "Vejrikoner kan få '-nat' (fx 'regnbyger-nat'); findes der ikke et natikon, bruges dagikonet. Ukendte navne vises ikke.\n"
+                . "Ikonerne i sættet nu:\n" . $ikonListe . "\n\n"
+                . "Mangler der et ikon, så foreslå det i filen dashboard-ikoner.json i projektets rod (admin godkender det i projektets Dashboard-fane):\n"
+                . "{\n"
+                . "  \"varmepumpe\": {\"beskrivelse\": \"Varmepumpe set forfra\", \"svg\": \"<rect x=\\\"3\\\" y=\\\"4\\\" width=\\\"18\\\" height=\\\"16\\\" rx=\\\"2\\\"/><path d=\\\"M8 12h8\\\"/>\"}\n"
+                . "}\n"
+                . "Krav til et forslag: navn med små bogstaver, tal og bindestreg; tegnet på 24×24 som streger (ingen fyld, farver, tekst eller billeder);\n"
+                . "kun path, circle, ellipse, rect, line, polyline og polygon. Tegn i samme stil som sættet (2 px streg, runde ender, luft til kanten).\n"
+                . "Brug ikonet i fliserne med det samme: indtil det er godkendt, vises det bare ikke.\n\n"
                 . "Regler:\n"
                 . "- Lav 1–5 fliser med det vigtigste fra projektet, set fra en skærm på væggen: et tal eller en status, man forstår på to sekunder.\n"
                 . "- Fliserne har intet eget design, ingen HTML og ingen JavaScript. Dashboardet bestemmer udseendet.\n"
@@ -2955,6 +3024,67 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
             <p class="muted">Projektet leverer fliser til <a href="dashboard.php">dashboardet</a> med filen dashboard.php i sin rod. Fliserne vælges på selve dashboardet (✎ nederst til højre); <a href="dashboard.php?miljo=test">testmiljøets fliser</a>.</p>
             <div class="actions"><button type="button" class="copy-btn" data-target="dashSnippet">Kopiér til Claude</button></div>
             <textarea id="dashSnippet" readonly spellcheck="false" style="min-height:420px"><?= h($dashSnippet) ?></textarea>
+
+            <h3 id="ikoner" style="margin-top:26px">Ikonforslag fra <?= h($projectName) ?></h3>
+            <?php if (!$ikonForslag): ?>
+                <p class="muted">Projektet foreslår ingen ikoner. Forslag lægges i <code><?= h(DASHBOARD_IKON_FORSLAG) ?></code> i projektets rod (se instruktionen ovenfor).</p>
+            <?php else: ?>
+                <div class="table-scroll"><table class="plads-table ikon-tabel">
+                    <thead><tr><th>Forslag</th><th>Navn</th><th>Beskrivelse</th><th>Status</th><th></th></tr></thead>
+                    <tbody>
+                    <?php foreach ($ikonForslag as $fNavn => $f): ?>
+                        <?php
+                        $iSat = $alleIkoner[$fNavn] ?? null;
+                        $iGrund = $iSat !== null && !$iSat['ekstra'];
+                        $iSamme = $iSat !== null && $iSat['svg'] === $f['svg'];
+                        ?>
+                        <tr>
+                            <td class="ikon-vis"><?= dashboard_ikon_svg($f['svg'], 40) ?></td>
+                            <td><code><?= h($fNavn) ?></code><br><span class="muted"><?= h(implode(', ', $f['miljoer'])) ?></span></td>
+                            <td><?= h($f['beskrivelse']) ?></td>
+                            <td>
+                                <?php if ($iSamme): ?><span class="badge ok">Godkendt</span>
+                                <?php elseif ($iGrund): ?><span class="badge warn">Navnet findes i grundsættet</span>
+                                <?php elseif ($iSat !== null): ?><span class="badge warn">Ændret</span> <span class="ikon-vis"><?= dashboard_ikon_svg($iSat['svg'], 24) ?></span> nu
+                                <?php else: ?><span class="badge">Nyt</span><?php endif; ?>
+                            </td>
+                            <td>
+                                <?php if (!$iSamme && !$iGrund): ?>
+                                    <form method="post" style="margin:0">
+                                        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                        <input type="hidden" name="action" value="ikon_godkend">
+                                        <input type="hidden" name="projekt" value="<?= h($projectName) ?>">
+                                        <input type="hidden" name="ikon" value="<?= h($fNavn) ?>">
+                                        <button type="submit" class="small"><?= $iSat !== null ? 'Erstat' : 'Godkend' ?></button>
+                                    </form>
+                                <?php endif; ?>
+                            </td>
+                        </tr>
+                    <?php endforeach; ?>
+                    </tbody>
+                </table></div>
+            <?php endif; ?>
+
+            <h3 style="margin-top:26px">Det fælles ikonsæt (<?= count($alleIkoner) ?>)</h3>
+            <div class="ikon-galleri">
+                <?php foreach ($alleIkoner as $iNavn => $i): ?>
+                    <div class="ikon-kort" title="<?= h($i['beskrivelse']) ?>">
+                        <?= dashboard_ikon_svg($i['svg'], 28) ?>
+                        <code><?= h($iNavn) ?></code>
+                        <?php if ($i['ekstra']): ?>
+                            <?php $ex = dashboard_ikoner_ekstra()[$iNavn] ?? []; ?>
+                            <span class="muted">fra <?= h((string)($ex[2] ?? '?')) ?></span>
+                            <form method="post" style="margin:0" onsubmit="return confirm('Fjern ikonet <?= h($iNavn) ?> fra sættet?');">
+                                <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                                <input type="hidden" name="action" value="ikon_fjern">
+                                <input type="hidden" name="projekt" value="<?= h($projectName) ?>">
+                                <input type="hidden" name="ikon" value="<?= h($iNavn) ?>">
+                                <button type="submit" class="small secondary">Fjern</button>
+                            </form>
+                        <?php endif; ?>
+                    </div>
+                <?php endforeach; ?>
+            </div>
 
         <?php elseif ($projectTab === 'indstillinger'): ?>
             <?php if ($projectRow !== null): ?>

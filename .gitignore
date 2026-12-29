@@ -25,3 +25,6 @@ autodeploy-state.php.lock
 # Dashboard (genereres på serveren)
 dashboard-data.php
 dashboard-data.php.lock
+
+# Godkendte ekstra dashboard-ikoner (genereres på serveren)
+dashboard-ikoner-ekstra.php

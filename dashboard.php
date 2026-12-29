@@ -122,7 +122,8 @@ $csrf = (string)$_SESSION['dashboard_csrf'];
 session_write_close();
 
 /* Versionen ændres, når siden er deployet igen, eller dashboardet er gemt (også fra en anden enhed). */
-$version = substr(sha1(filemtime(__FILE__) . '|' . filemtime(__DIR__ . '/dashboard_lib.php') . '|' . (int)$layout['rev']), 0, 12);
+$version = substr(sha1(filemtime(__FILE__) . '|' . filemtime(__DIR__ . '/dashboard_lib.php') . '|' . filemtime(__DIR__ . '/dashboard_ikoner.php')
+    . '|' . (int)@filemtime(DASHBOARD_IKON_FIL_EKSTRA) . '|' . (int)$layout['rev']), 0, 12);
 if (isset($_GET['version'])) {
     dashboard_json(200, ['version' => $version]);
 }
@@ -173,6 +174,7 @@ $boot = [
     'version'   => $version,
     'gemUrl'    => (string)($_SERVER['REQUEST_URI'] ?? ''),
     'miljo'     => $miljo,
+    'ikoner'    => array_map(static fn(array $i): string => $i['svg'], dashboard_ikoner()),
 ];
 $selfPath = strtok((string)($_SERVER['REQUEST_URI'] ?? ''), '?') ?: '';
 ?>
@@ -224,6 +226,12 @@ body.nat { filter:brightness(.35); }
 .graf .top .vaerdi { font-size:clamp(26px, 3.4vw, 44px); }
 .graf svg { flex:1; width:100%; min-height:0; margin-top:6px; overflow:visible; }
 .graf .akse { display:flex; justify-content:space-between; font-size:12px; color:var(--svag); margin-top:2px; }
+.ikon { width:1em; height:1em; flex:none; stroke:currentColor; fill:none; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
+.vaerdi .ikon { width:.78em; height:.78em; margin-right:.18em; vertical-align:-.04em; color:var(--svag); }
+.tekststor .ikon { width:1.15em; height:1.15em; margin-right:.3em; vertical-align:-.2em; color:var(--svag); }
+.hoved .titel .ikon { width:16px; height:16px; margin-right:6px; vertical-align:-3px; }
+.linjer .ikon { width:20px; height:20px; margin-right:8px; vertical-align:-4px; color:var(--svag); }
+.ikon.s-ok { color:var(--ok); } .ikon.s-advarsel { color:var(--advarsel); } .ikon.s-fejl { color:var(--fejl); }
 .fejltekst { color:var(--svag); font-size:15px; }
 .ur .hoved { display:none; }
 .ur .tid { font-size:clamp(56px, 9vw, 120px); font-weight:700; letter-spacing:-.03em; line-height:1; font-variant-numeric:tabular-nums; }
@@ -284,6 +292,21 @@ const gitter = document.getElementById('gitter');
 const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt !== undefined) e.textContent = txt; return e; };
 const STR = ['1x1', '2x1', '1x2', '2x2'];
 
+/* Ikon fra det fælles sæt; '-nat' falder tilbage til dagikonet. Ukendte navne giver null. */
+function ikon(navn, status) {
+    if (!navn) return null;
+    const svg = BOOT.ikoner[navn] ?? (navn.endsWith('-nat') ? BOOT.ikoner[navn.slice(0, -4)] : undefined);
+    if (!svg) return null;
+    const NS = 'http://www.w3.org/2000/svg';
+    const e = document.createElementNS(NS, 'svg');
+    e.setAttribute('viewBox', '0 0 24 24');
+    e.setAttribute('class', 'ikon' + (status && status !== 'neutral' ? ' s-' + status : ''));
+    e.setAttribute('aria-hidden', 'true');
+    e.innerHTML = svg;
+    return e;
+}
+const medIkon = (elm, navn, status) => { const i = ikon(navn, status); if (i) elm.prepend(i); return elm; };
+
 async function hentManifest(navn) {
     if (manifest[navn]) return manifest[navn];
     const p = projekter[navn];
@@ -301,7 +324,7 @@ async function hentManifest(navn) {
 
 /* ---------- Tegning af de enkelte typer ---------- */
 function tegnTal(krop, d) {
-    const v = el('div', 'vaerdi', d.vaerdi);
+    const v = medIkon(el('div', 'vaerdi', d.vaerdi), d.ikon, d.status);
     if (d.enhed) v.append(el('span', 'enhed', d.enhed));
     krop.append(v);
     if (d.tekst) krop.append(el('div', 'under', d.tekst));
@@ -311,7 +334,9 @@ function tegnListe(krop, d) {
     for (const l of d.linjer) {
         const li = el('li');
         const t = el('span', 't');
-        if (l.status !== 'neutral') t.append(el('span', 'prik s-' + l.status));
+        const li_ikon = ikon(l.ikon, l.status);
+        if (li_ikon) t.append(li_ikon);
+        else if (l.status !== 'neutral') t.append(el('span', 'prik s-' + l.status));
         t.append(document.createTextNode(l.tekst));
         li.append(t);
         if (l.vaerdi) li.append(el('span', 'v', l.vaerdi));
@@ -321,14 +346,14 @@ function tegnListe(krop, d) {
     krop.append(ul);
 }
 function tegnTekst(krop, d) {
-    krop.append(el('div', 'tekststor', d.tekst));
+    krop.append(medIkon(el('div', 'tekststor', d.tekst), d.ikon, d.status));
     if (d.undertekst) krop.append(el('div', 'under', d.undertekst));
 }
 function tegnGraf(krop, d) {
     const g = el('div', 'graf');
     if (d.vaerdi || d.tekst) {
         const top = el('div', 'top');
-        if (d.vaerdi) { const v = el('div', 'vaerdi', d.vaerdi); if (d.enhed) v.append(el('span', 'enhed', d.enhed)); top.append(v); }
+        if (d.vaerdi) { const v = medIkon(el('div', 'vaerdi', d.vaerdi), d.ikon, d.status); if (d.enhed) v.append(el('span', 'enhed', d.enhed)); top.append(v); }
         if (d.tekst) top.append(el('div', 'under', d.tekst));
         g.append(top);
     }
@@ -414,7 +439,9 @@ async function projektFlise(boks, f) {
         krop.append(el('div', 'fejltekst', manifest[f.p] === null ? 'Projektet svarer ikke.' : 'Flisen findes ikke længere eller kræver adgang.'));
         return;
     }
-    boks.querySelector('.titel').textContent = info.titel;
+    const titel = boks.querySelector('.titel');
+    titel.textContent = info.titel;
+    medIkon(titel, info.ikon);
     const url = projekter[f.p].url + '?flise=' + encodeURIComponent(f.f);
     let sidstOk = 0;
     const hent = async () => {
