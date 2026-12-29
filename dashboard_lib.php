@@ -22,8 +22,14 @@ declare(strict_types=1);
  * Data pr. type (alle felter er valgfri, undtagen dem der er markeret med *):
  *   tal:   vaerdi*, enhed, tekst, status, ikon
  *   liste: linjer* => [[tekst*, vaerdi, status, ikon], …]  (højst 8 linjer)
- *   graf:  punkter* => [[x* (etiket), y* (tal)], …], form ('linje' | 'soejler'), markering (index for "nu"),
- *          vaerdi, enhed, tekst, status, min, max, ikon
+ *   graf:  én serie:      punkter* => [[x* (etiket), y* (tal)], …], form ('linje' | 'soejler'), min, max
+ *          flere serier:  x* => [etiket, …], serier* => [[
+ *                             'navn' => 'Temperatur', 'enhed' => '°C', 'form' => 'linje' | 'soejler',
+ *                             'akse' => 'venstre' | 'hoejre', 'vaerdier'* => [tal eller null, …],
+ *                             'farve' => 'blaa' | 'orange' | 'groen' | 'gul' | 'roed' | 'lilla' | 'cyan' | 'graa',
+ *                             'vaerdi' => tekst i forklaringen (ellers værdien ved markering), 'min', 'max'], …]  (højst 4 serier)
+ *          fælles: markering (index for "nu"), akser (true: tal og enhed på y-akserne; standard ved serier),
+ *          xenhed (fx 'kl.'), vaerdi, enhed, tekst, status, ikon
  *   tekst: tekst*, undertekst, status, ikon
  * ikon: et navn fra det fælles ikonsæt (dashboard_ikoner.php), fx 'regn' eller 'alarm'. Ukendte navne vises ikke.
  * Et vejrikon med '-nat' (fx 'regn-nat') falder tilbage til dagikonet, hvis der ikke findes et natikon.
@@ -44,6 +50,7 @@ require_once __DIR__ . '/adgang.php';
 require_once __DIR__ . '/dashboard_ikoner.php';
 
 const DASHBOARD_TYPER = ['tal', 'liste', 'graf', 'tekst'];
+const DASHBOARD_FARVER = ['blaa', 'orange', 'groen', 'gul', 'roed', 'lilla', 'cyan', 'graa'];
 const DASHBOARD_STR = ['1x1', '2x1', '1x2', '2x2'];
 const DASHBOARD_STATUS = ['ok', 'advarsel', 'fejl', 'neutral'];
 
@@ -113,31 +120,70 @@ function dashboard_normaliser(string $type, array $d): array
             }
             return ['linjer' => $linjer, 'status' => dashboard_status($d['status'] ?? null)];
         case 'graf':
-            if (!is_array($d['punkter'] ?? null)) {
-                throw new InvalidArgumentException('graf kræver punkter');
-            }
-            $punkter = [];
-            foreach (array_slice(array_values($d['punkter']), 0, 200) as $p) {
-                if (is_array($p) && is_numeric($p['y'] ?? null)) {
-                    $punkter[] = ['x' => dashboard_kort(dashboard_tekst($p['x'] ?? ''), 20), 'y' => (float)$p['y']];
+            $tal = static fn(mixed $v): ?float => is_numeric($v) && is_finite((float)$v) ? (float)$v : null;
+            $graenser = static function (array $kilde, array $maal) use ($tal): array {
+                foreach (['min', 'max'] as $k) {
+                    if (($v = $tal($kilde[$k] ?? null)) !== null) {
+                        $maal[$k] = $v;
+                    }
                 }
+                return $maal;
+            };
+            if (is_array($d['serier'] ?? null)) {
+                // Flere serier på fælles x-akse
+                if (!is_array($d['x'] ?? null)) {
+                    throw new InvalidArgumentException('graf med serier kræver x');
+                }
+                $x = array_map(static fn($v) => dashboard_kort(dashboard_tekst($v), 20), array_slice(array_values($d['x']), 0, 200));
+                $serier = [];
+                foreach (array_slice(array_values($d['serier']), 0, 4) as $sr) {
+                    if (!is_array($sr) || !is_array($sr['vaerdier'] ?? null)) {
+                        continue;
+                    }
+                    $v = array_map($tal, array_slice(array_values($sr['vaerdier']), 0, count($x)));
+                    $serier[] = $graenser($sr, [
+                        'navn'     => dashboard_kort(dashboard_tekst($sr['navn'] ?? ''), 40),
+                        'enhed'    => dashboard_kort(dashboard_tekst($sr['enhed'] ?? ''), 12),
+                        'form'     => ($sr['form'] ?? '') === 'soejler' ? 'soejler' : 'linje',
+                        'akse'     => ($sr['akse'] ?? '') === 'hoejre' ? 'hoejre' : 'venstre',
+                        'farve'    => in_array($sr['farve'] ?? null, DASHBOARD_FARVER, true) ? $sr['farve'] : '',
+                        'vaerdi'   => array_key_exists('vaerdi', $sr) ? dashboard_kort(dashboard_tekst($sr['vaerdi']), 40) : null,
+                        'vaerdier' => array_pad($v, count($x), null),
+                    ]);
+                }
+                $akser = ($d['akser'] ?? true) !== false;
+            } else {
+                // Én serie som [x, y]-punkter (den oprindelige form)
+                if (!is_array($d['punkter'] ?? null)) {
+                    throw new InvalidArgumentException('graf kræver punkter eller serier');
+                }
+                $x = $v = [];
+                foreach (array_slice(array_values($d['punkter']), 0, 200) as $p) {
+                    if (is_array($p) && ($y = $tal($p['y'] ?? null)) !== null) {
+                        $x[] = dashboard_kort(dashboard_tekst($p['x'] ?? ''), 20);
+                        $v[] = $y;
+                    }
+                }
+                $serier = [$graenser($d, [
+                    'navn' => '', 'enhed' => dashboard_kort(dashboard_tekst($d['enhed'] ?? ''), 12),
+                    'form' => ($d['form'] ?? '') === 'soejler' ? 'soejler' : 'linje', 'akse' => 'venstre',
+                    'farve' => '', 'vaerdi' => null, 'vaerdier' => $v,
+                ])];
+                $akser = ($d['akser'] ?? false) === true;
             }
             $ud = [
-                'punkter' => $punkter,
-                'form'    => ($d['form'] ?? '') === 'soejler' ? 'soejler' : 'linje',
+                'x'       => $x,
+                'serier'  => $serier,
+                'akser'   => $akser,
+                'xenhed'  => $tekstfelt('xenhed'),
                 'vaerdi'  => $tekstfelt('vaerdi'),
                 'enhed'   => $tekstfelt('enhed'),
                 'tekst'   => $tekstfelt('tekst'),
                 'status'  => dashboard_status($d['status'] ?? null),
                 'ikon'    => dashboard_ikon($d['ikon'] ?? null),
             ];
-            if (is_int($d['markering'] ?? null)) {
+            if (is_int($d['markering'] ?? null) && $d['markering'] >= 0 && $d['markering'] < count($x)) {
                 $ud['markering'] = $d['markering'];
-            }
-            foreach (['min', 'max'] as $k) {
-                if (is_numeric($d[$k] ?? null)) {
-                    $ud[$k] = (float)$d[$k];
-                }
             }
             return $ud;
         default: // tekst
