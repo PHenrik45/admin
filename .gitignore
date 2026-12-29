@@ -21,3 +21,7 @@ plads-cache.php
 # Automatisk deploy (genereres på serveren)
 autodeploy-state.php
 autodeploy-state.php.lock
+
+# Dashboard (genereres på serveren)
+dashboard-data.php
+dashboard-data.php.lock

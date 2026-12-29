@@ -1,0 +1,187 @@
+<?php
+declare(strict_types=1);
+
+/*
+ * Fliser til det fælles dashboard (admin/dashboard.php). Et projekt leverer fliser med én fil,
+ * dashboard.php i projektets rod:
+ *
+ *   <?php
+ *   require dirname(__DIR__, 2) . '/Web/admin/dashboard_lib.php';
+ *   dashboard_fliser([
+ *       'nu' => [
+ *           'titel'    => 'Strøm nu',
+ *           'type'     => 'tal',          // tal | liste | graf | tekst
+ *           'str'      => '1x1',          // 1x1 | 2x1 | 1x2 | 2x2 (bredde x højde)
+ *           'interval' => 60,             // sekunder mellem opdateringer (min. 15)
+ *           'adgang'   => true,           // kræver adgang til projektet (standard: false)
+ *           'data'     => fn(?array $bruger): array => ['vaerdi' => '1,8', 'enhed' => 'kW'],
+ *       ],
+ *   ]);
+ *
+ * Data pr. type (alle felter er valgfri, undtagen dem der er markeret med *):
+ *   tal:   vaerdi*, enhed, tekst, status
+ *   liste: linjer* => [[tekst*, vaerdi, status], …]  (højst 8 linjer)
+ *   graf:  punkter* => [[x* (etiket), y* (tal)], …], form ('linje' | 'soejler'), markering (index for "nu"),
+ *          vaerdi, enhed, tekst, status, min, max
+ *   tekst: tekst*, undertekst, status
+ * status: 'ok' (grøn), 'advarsel' (gul), 'fejl' (rød) eller 'neutral' (standard).
+ * $bruger er adgang_bruger() for enheden (null hvis den ikke er tilmeldt).
+ *
+ * Svar: ?liste giver fliserne (dem enheden må se), ?flise=<id> giver data som JSON.
+ * Dashboardet tegner fliserne; projektet bestemmer kun indholdet.
+ */
+
+if (realpath((string)($_SERVER['SCRIPT_FILENAME'] ?? '')) === __FILE__) {
+    http_response_code(404);
+    exit;
+}
+
+require_once __DIR__ . '/adgang.php';
+
+const DASHBOARD_TYPER = ['tal', 'liste', 'graf', 'tekst'];
+const DASHBOARD_STR = ['1x1', '2x1', '1x2', '2x2'];
+const DASHBOARD_STATUS = ['ok', 'advarsel', 'fejl', 'neutral'];
+
+function dashboard_json(int $status, array $data): never
+{
+    http_response_code($status);
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION | JSON_INVALID_UTF8_SUBSTITUTE);
+    exit;
+}
+
+/** Tekst til visning: tal formateres med dansk komma, andet laves til tekst. */
+function dashboard_tekst(mixed $v): string
+{
+    if (is_int($v)) {
+        return number_format($v, 0, ',', '.');
+    }
+    if (is_float($v)) {
+        $dec = abs($v) >= 100 ? 0 : (abs($v) >= 10 ? 1 : 2);
+        $txt = number_format($v, $dec, ',', '.');
+        return $dec > 0 ? rtrim(rtrim($txt, '0'), ',') : $txt;   // 7,50 -> 7,5 og 10,0 -> 10
+    }
+    return is_scalar($v) ? trim((string)$v) : '';
+}
+
+/** Højst $n tegn (UTF-8, uden at kræve mbstring). */
+function dashboard_kort(string $s, int $n): string
+{
+    return preg_match('/^.{0,' . $n . '}/us', $s, $m) ? $m[0] : substr($s, 0, $n);
+}
+
+function dashboard_status(mixed $v): string
+{
+    return is_string($v) && in_array($v, DASHBOARD_STATUS, true) ? $v : 'neutral';
+}
+
+/** Ensretter projektets data efter flisens type. Kaster en undtagelse, hvis et krævet felt mangler. */
+function dashboard_normaliser(string $type, array $d): array
+{
+    $tekstfelt = static fn(string $k): string => dashboard_kort(dashboard_tekst($d[$k] ?? ''), 200);
+    switch ($type) {
+        case 'tal':
+            if (!array_key_exists('vaerdi', $d)) {
+                throw new InvalidArgumentException('tal kræver vaerdi');
+            }
+            return ['vaerdi' => $tekstfelt('vaerdi'), 'enhed' => $tekstfelt('enhed'), 'tekst' => $tekstfelt('tekst'), 'status' => dashboard_status($d['status'] ?? null)];
+        case 'liste':
+            if (!is_array($d['linjer'] ?? null)) {
+                throw new InvalidArgumentException('liste kræver linjer');
+            }
+            $linjer = [];
+            foreach (array_slice(array_values($d['linjer']), 0, 8) as $l) {
+                $l = is_array($l) ? $l : ['tekst' => $l];
+                $linjer[] = [
+                    'tekst'  => dashboard_kort(dashboard_tekst($l['tekst'] ?? ''), 120),
+                    'vaerdi' => dashboard_kort(dashboard_tekst($l['vaerdi'] ?? ''), 40),
+                    'status' => dashboard_status($l['status'] ?? null),
+                ];
+            }
+            return ['linjer' => $linjer, 'status' => dashboard_status($d['status'] ?? null)];
+        case 'graf':
+            if (!is_array($d['punkter'] ?? null)) {
+                throw new InvalidArgumentException('graf kræver punkter');
+            }
+            $punkter = [];
+            foreach (array_slice(array_values($d['punkter']), 0, 200) as $p) {
+                if (is_array($p) && is_numeric($p['y'] ?? null)) {
+                    $punkter[] = ['x' => dashboard_kort(dashboard_tekst($p['x'] ?? ''), 20), 'y' => (float)$p['y']];
+                }
+            }
+            $ud = [
+                'punkter' => $punkter,
+                'form'    => ($d['form'] ?? '') === 'soejler' ? 'soejler' : 'linje',
+                'vaerdi'  => $tekstfelt('vaerdi'),
+                'enhed'   => $tekstfelt('enhed'),
+                'tekst'   => $tekstfelt('tekst'),
+                'status'  => dashboard_status($d['status'] ?? null),
+            ];
+            if (is_int($d['markering'] ?? null)) {
+                $ud['markering'] = $d['markering'];
+            }
+            foreach (['min', 'max'] as $k) {
+                if (is_numeric($d[$k] ?? null)) {
+                    $ud[$k] = (float)$d[$k];
+                }
+            }
+            return $ud;
+        default: // tekst
+            if (!array_key_exists('tekst', $d)) {
+                throw new InvalidArgumentException('tekst kræver tekst');
+            }
+            return ['tekst' => dashboard_kort(dashboard_tekst($d['tekst']), 500), 'undertekst' => $tekstfelt('undertekst'), 'status' => dashboard_status($d['status'] ?? null)];
+    }
+}
+
+/** Projektets fliser: svarer på ?liste og ?flise=<id> og stopper scriptet. */
+function dashboard_fliser(array $fliser): never
+{
+    $bruger = adgang_bruger();
+    $harAdgang = $bruger !== null && $bruger['har_adgang'];
+
+    $synlige = [];
+    foreach ($fliser as $id => $f) {
+        if (!is_string($id) || !preg_match('/^[a-z0-9_-]{1,40}$/i', $id) || !is_array($f) || !is_callable($f['data'] ?? null)) {
+            continue;
+        }
+        if (!empty($f['adgang']) && !$harAdgang) {
+            continue;
+        }
+        $synlige[$id] = $f;
+    }
+
+    $id = $_GET['flise'] ?? null;
+    if (!is_string($id)) {
+        $liste = [];
+        foreach ($synlige as $fid => $f) {
+            $type = in_array($f['type'] ?? '', DASHBOARD_TYPER, true) ? $f['type'] : 'tekst';
+            $liste[] = [
+                'id'       => $fid,
+                'titel'    => dashboard_kort(dashboard_tekst($f['titel'] ?? $fid), 60),
+                'type'     => $type,
+                'str'      => in_array($f['str'] ?? '', DASHBOARD_STR, true) ? $f['str'] : '1x1',
+                'interval' => max(15, (int)($f['interval'] ?? 300)),
+            ];
+        }
+        [$projekt] = adgang_detect_project();
+        dashboard_json(200, ['version' => 1, 'projekt' => $projekt, 'fliser' => $liste]);
+    }
+
+    if (!isset($synlige[$id])) {
+        dashboard_json(isset($fliser[$id]) ? 403 : 404, ['ok' => false, 'fejl' => isset($fliser[$id]) ? 'Ingen adgang' : 'Ukendt flise']);
+    }
+    $f = $synlige[$id];
+    $type = in_array($f['type'] ?? '', DASHBOARD_TYPER, true) ? $f['type'] : 'tekst';
+    try {
+        $data = ($f['data'])($bruger);
+        if (!is_array($data)) {
+            throw new UnexpectedValueException('data skal returnere et array');
+        }
+        dashboard_json(200, ['ok' => true, 'tid' => time(), 'data' => dashboard_normaliser($type, $data)]);
+    } catch (Throwable $e) {
+        error_log('dashboard ' . $id . ': ' . $e->getMessage());
+        dashboard_json(500, ['ok' => false, 'fejl' => 'Kunne ikke hente data']);
+    }
+}
