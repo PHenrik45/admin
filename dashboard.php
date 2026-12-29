@@ -240,6 +240,9 @@ body.nat { filter:brightness(.35); }
 .graf .yenhed { font-size:11px; color:var(--svag); padding-bottom:6px; white-space:nowrap; }
 .graf .yenhed.hoejre { text-align:right; }
 .graf .akse { display:flex; justify-content:space-between; font-size:12px; color:var(--svag); margin-top:3px; }
+.detaljer { display:flex; flex-wrap:wrap; gap:4px 18px; margin-top:10px; font-size:clamp(14px, 1.5vw, 18px); color:var(--tekst); font-variant-numeric:tabular-nums; }
+.detalje { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
+.detalje .ikon { width:1.15em; height:1.15em; color:var(--svag); }
 .ikon { width:1em; height:1em; flex:none; stroke:currentColor; fill:none; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
 .vaerdi .ikon { width:.78em; height:.78em; margin-right:.18em; vertical-align:-.04em; color:var(--svag); }
 .tekststor .ikon { width:1.15em; height:1.15em; margin-right:.3em; vertical-align:-.2em; color:var(--svag); }
@@ -342,6 +345,11 @@ function tegnTal(krop, d) {
     if (d.enhed) v.append(el('span', 'enhed', d.enhed));
     krop.append(v);
     if (d.tekst) krop.append(el('div', 'under', d.tekst));
+    if (d.detaljer?.length) {
+        const r = el('div', 'detaljer');
+        for (const dt of d.detaljer) r.append(medIkon(el('span', 'detalje', dt.tekst), dt.ikon));
+        krop.append(r);
+    }
 }
 function tegnListe(krop, d) {
     const ul = el('ul', 'linjer');
