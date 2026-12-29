@@ -350,6 +350,7 @@ $projectTabs = [
     'db'            => 'Database',
     'claude'        => 'Tabeller til Claude',
     'adgang'        => 'Adgang',
+    'dashboard'     => 'Dashboard',
     'indstillinger' => 'Indstillinger',
 ];
 /** Query til et projekts opgave (bruges i links og redirects). */
@@ -1889,7 +1890,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
     <p class="intro">Genveje til websites og projekter med deploy, config.php og database.</p>
 
     <?php if ($adminDevice !== null): ?>
-        <p class="whoami">Du er genkendt som <strong><?= h((string)$adminDevice['Navn']) ?></strong> på <?= h((string)$adminDevice['EnhedNavn']) ?> · <a href="<?= h($tilmeldUrl) ?>">Enhed</a></p>
+        <p class="whoami">Du er genkendt som <strong><?= h((string)$adminDevice['Navn']) ?></strong> på <?= h((string)$adminDevice['EnhedNavn']) ?> · <a href="<?= h($tilmeldUrl) ?>">Enhed</a> · <a href="dashboard.php">Dashboard</a></p>
     <?php elseif (!$isAuthorized): ?>
         <p class="whoami"><a href="<?= h($tilmeldUrl) ?>">Tilmeld denne enhed</a></p>
     <?php endif; ?>
@@ -2909,6 +2910,51 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                     . "// fx: echo adgang_dropdown('<svg viewBox=\"0 0 24 24\" width=\"24\" height=\"24\">...</svg>', 'projekt-menu');\n"
                     . "// CSS i projektet: .projekt-menu { margin-left:auto; }  .projekt-menu .adgang-ikon { color:#fff; }\n") ?></textarea>
             <?php endif; ?>
+
+        <?php elseif ($projectTab === 'dashboard'): ?>
+            <?php
+            $dbWeb = is_file($webRoot . DIRECTORY_SEPARATOR . $projectName . '/dashboard.php');
+            $dbProd = is_file($prodRoot . DIRECTORY_SEPARATOR . $projectName . '/dashboard.php');
+            $dashSnippet = "Lav fliser til det fælles dashboard for projektet {$projectName}.\n\n"
+                . "Dashboardet (admin/dashboard.php) vises fx på en tablet, der altid er tændt. Admin-siden tegner fliserne; projektet leverer kun indholdet.\n"
+                . "Opret filen dashboard.php i projektets rod:\n\n"
+                . "<?php\n"
+                . "declare(strict_types=1);\n"
+                . "require dirname(__DIR__, 2) . '/Web/admin/dashboard_lib.php';   // virker fra både Web/{$projectName} og Prod/{$projectName}\n\n"
+                . "dashboard_fliser([\n"
+                . "    'eksempel' => [\n"
+                . "        'titel'    => 'Kort titel',\n"
+                . "        'type'     => 'tal',      // tal | liste | graf | tekst\n"
+                . "        'str'      => '1x1',      // standardstørrelse: 1x1 | 2x1 | 1x2 | 2x2 (bredde x højde)\n"
+                . "        'interval' => 300,        // sekunder mellem opdateringer (mindst 15)\n"
+                . "        'adgang'   => false,      // true: kun for enheder med adgang til projektet\n"
+                . "        'data'     => function (?array \$bruger): array {   // \$bruger = adgang_bruger(), null for ukendt enhed\n"
+                . "            return ['vaerdi' => 21.5, 'enhed' => '°C', 'tekst' => 'Stuen', 'status' => 'ok'];\n"
+                . "        },\n"
+                . "    ],\n"
+                . "]);\n\n"
+                . "Data pr. type (* = krævet):\n"
+                . "- tal:   vaerdi*, enhed, tekst, status\n"
+                . "- liste: linjer* => [['tekst' => …*, 'vaerdi' => …, 'status' => …], …] (højst 8 linjer)\n"
+                . "- graf:  punkter* => [['x' => etiket*, 'y' => tal*], …], form ('linje' eller 'soejler'), markering (index for \"nu\"), vaerdi, enhed, tekst, status, min, max\n"
+                . "- tekst: tekst*, undertekst, status\n"
+                . "status: 'ok' (grøn), 'advarsel' (gul), 'fejl' (rød) eller 'neutral'. Tal formateres automatisk med dansk komma.\n\n"
+                . "Regler:\n"
+                . "- Lav 1–5 fliser med det vigtigste fra projektet, set fra en skærm på væggen: et tal eller en status, man forstår på to sekunder.\n"
+                . "- Fliserne har intet eget design, ingen HTML og ingen JavaScript. Dashboardet bestemmer udseendet.\n"
+                . "- data-funktionen skal være hurtig (under 1 sek.) og må ikke ændre noget. Brug projektets eksisterende funktioner, config og cache.\n"
+                . "- Brug 'adgang' => true for personlige data; kræver data et nummer, så brug \$bruger['nummer'].\n"
+                . "- Vælg interval efter hvor tit data ændrer sig (fx 60 for målinger, 900 for vejrudsigter).\n"
+                . "- Test med {$projectName}/dashboard.php?liste og {$projectName}/dashboard.php?flise=<id> i testmiljøet.\n"
+                . "- Fliserne vælges og placeres på dashboardet (✎ nederst til højre). Med ?miljo=test vises testmiljøets fliser.\n";
+            ?>
+            <p>
+                Test: <?= $dbWeb ? '<span class="badge ok">dashboard.php findes</span> <a href="' . h($webUrl . '/' . rawurlencode($projectName) . '/dashboard.php?liste') . '">vis fliser</a>' : '<span class="badge">ingen fliser</span>' ?>
+                &nbsp; Prod: <?= $dbProd ? '<span class="badge ok">dashboard.php findes</span> <a href="' . h($prodUrl . '/' . rawurlencode($projectName) . '/dashboard.php?liste') . '">vis fliser</a>' : '<span class="badge">ingen fliser</span>' ?>
+            </p>
+            <p class="muted">Projektet leverer fliser til <a href="dashboard.php">dashboardet</a> med filen dashboard.php i sin rod. Fliserne vælges på selve dashboardet (✎ nederst til højre); <a href="dashboard.php?miljo=test">testmiljøets fliser</a>.</p>
+            <div class="actions"><button type="button" class="copy-btn" data-target="dashSnippet">Kopiér til Claude</button></div>
+            <textarea id="dashSnippet" readonly spellcheck="false" style="min-height:420px"><?= h($dashSnippet) ?></textarea>
 
         <?php elseif ($projectTab === 'indstillinger'): ?>
             <?php if ($projectRow !== null): ?>
