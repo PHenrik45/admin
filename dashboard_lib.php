@@ -13,17 +13,21 @@ declare(strict_types=1);
  *           'type'     => 'tal',          // tal | liste | graf | tekst
  *           'str'      => '1x1',          // 1x1 | 2x1 | 1x2 | 2x2 (bredde x højde)
  *           'interval' => 60,             // sekunder mellem opdateringer (min. 15)
+ *           'ikon'     => 'lyn',          // valgfrit ikon foran titlen (navn fra det fælles ikonsæt)
  *           'adgang'   => true,           // kræver adgang til projektet (standard: false)
  *           'data'     => fn(?array $bruger): array => ['vaerdi' => '1,8', 'enhed' => 'kW'],
  *       ],
  *   ]);
  *
  * Data pr. type (alle felter er valgfri, undtagen dem der er markeret med *):
- *   tal:   vaerdi*, enhed, tekst, status
- *   liste: linjer* => [[tekst*, vaerdi, status], …]  (højst 8 linjer)
+ *   tal:   vaerdi*, enhed, tekst, status, ikon
+ *   liste: linjer* => [[tekst*, vaerdi, status, ikon], …]  (højst 8 linjer)
  *   graf:  punkter* => [[x* (etiket), y* (tal)], …], form ('linje' | 'soejler'), markering (index for "nu"),
- *          vaerdi, enhed, tekst, status, min, max
- *   tekst: tekst*, undertekst, status
+ *          vaerdi, enhed, tekst, status, min, max, ikon
+ *   tekst: tekst*, undertekst, status, ikon
+ * ikon: et navn fra det fælles ikonsæt (dashboard_ikoner.php), fx 'regn' eller 'alarm'. Ukendte navne vises ikke.
+ * Et vejrikon med '-nat' (fx 'regn-nat') falder tilbage til dagikonet, hvis der ikke findes et natikon.
+ * Mangler et ikon i sættet, kan projektet foreslå det i dashboard-ikoner.json (se dashboard_ikoner.php).
  * status: 'ok' (grøn), 'advarsel' (gul), 'fejl' (rød) eller 'neutral' (standard).
  * $bruger er adgang_bruger() for enheden (null hvis den ikke er tilmeldt).
  *
@@ -37,6 +41,7 @@ if (realpath((string)($_SERVER['SCRIPT_FILENAME'] ?? '')) === __FILE__) {
 }
 
 require_once __DIR__ . '/adgang.php';
+require_once __DIR__ . '/dashboard_ikoner.php';
 
 const DASHBOARD_TYPER = ['tal', 'liste', 'graf', 'tekst'];
 const DASHBOARD_STR = ['1x1', '2x1', '1x2', '2x2'];
@@ -71,6 +76,12 @@ function dashboard_kort(string $s, int $n): string
     return preg_match('/^.{0,' . $n . '}/us', $s, $m) ? $m[0] : substr($s, 0, $n);
 }
 
+/** Ikonnavn eller '' (navnet tjekkes kun for form; findes det ikke i sættet, vises intet). */
+function dashboard_ikon(mixed $v): string
+{
+    return is_string($v) && dashboard_ikon_navn_ok($v) ? $v : '';
+}
+
 function dashboard_status(mixed $v): string
 {
     return is_string($v) && in_array($v, DASHBOARD_STATUS, true) ? $v : 'neutral';
@@ -85,7 +96,7 @@ function dashboard_normaliser(string $type, array $d): array
             if (!array_key_exists('vaerdi', $d)) {
                 throw new InvalidArgumentException('tal kræver vaerdi');
             }
-            return ['vaerdi' => $tekstfelt('vaerdi'), 'enhed' => $tekstfelt('enhed'), 'tekst' => $tekstfelt('tekst'), 'status' => dashboard_status($d['status'] ?? null)];
+            return ['vaerdi' => $tekstfelt('vaerdi'), 'enhed' => $tekstfelt('enhed'), 'tekst' => $tekstfelt('tekst'), 'status' => dashboard_status($d['status'] ?? null), 'ikon' => dashboard_ikon($d['ikon'] ?? null)];
         case 'liste':
             if (!is_array($d['linjer'] ?? null)) {
                 throw new InvalidArgumentException('liste kræver linjer');
@@ -97,6 +108,7 @@ function dashboard_normaliser(string $type, array $d): array
                     'tekst'  => dashboard_kort(dashboard_tekst($l['tekst'] ?? ''), 120),
                     'vaerdi' => dashboard_kort(dashboard_tekst($l['vaerdi'] ?? ''), 40),
                     'status' => dashboard_status($l['status'] ?? null),
+                    'ikon'   => dashboard_ikon($l['ikon'] ?? null),
                 ];
             }
             return ['linjer' => $linjer, 'status' => dashboard_status($d['status'] ?? null)];
@@ -117,6 +129,7 @@ function dashboard_normaliser(string $type, array $d): array
                 'enhed'   => $tekstfelt('enhed'),
                 'tekst'   => $tekstfelt('tekst'),
                 'status'  => dashboard_status($d['status'] ?? null),
+                'ikon'    => dashboard_ikon($d['ikon'] ?? null),
             ];
             if (is_int($d['markering'] ?? null)) {
                 $ud['markering'] = $d['markering'];
@@ -131,7 +144,7 @@ function dashboard_normaliser(string $type, array $d): array
             if (!array_key_exists('tekst', $d)) {
                 throw new InvalidArgumentException('tekst kræver tekst');
             }
-            return ['tekst' => dashboard_kort(dashboard_tekst($d['tekst']), 500), 'undertekst' => $tekstfelt('undertekst'), 'status' => dashboard_status($d['status'] ?? null)];
+            return ['tekst' => dashboard_kort(dashboard_tekst($d['tekst']), 500), 'undertekst' => $tekstfelt('undertekst'), 'status' => dashboard_status($d['status'] ?? null), 'ikon' => dashboard_ikon($d['ikon'] ?? null)];
     }
 }
 
@@ -163,6 +176,7 @@ function dashboard_fliser(array $fliser): never
                 'type'     => $type,
                 'str'      => in_array($f['str'] ?? '', DASHBOARD_STR, true) ? $f['str'] : '1x1',
                 'interval' => max(15, (int)($f['interval'] ?? 300)),
+                'ikon'     => dashboard_ikon($f['ikon'] ?? null),
             ];
         }
         [$projekt] = adgang_detect_project();
