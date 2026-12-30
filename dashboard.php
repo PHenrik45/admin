@@ -216,9 +216,9 @@ html, body { margin:0; height:100%; background:var(--bg); color:var(--tekst); fo
 body { padding:calc(var(--gap) + env(safe-area-inset-top)) var(--gap) var(--gap); -webkit-user-select:none; user-select:none; transition:filter 2s; }
 body.nat { filter:brightness(.35); }
 .gitter { display:grid; gap:var(--gap); grid-template-columns:repeat(var(--kol), minmax(0, 1fr));
-  grid-auto-rows:max(160px, calc((100dvh - 4 * var(--gap)) / 3)); grid-auto-flow:dense; }
+  grid-auto-rows:var(--raekke, max(160px, calc((100dvh - 4 * var(--gap)) / 3))); grid-auto-flow:dense; }
 .flise { position:relative; background:var(--flise); border:1px solid var(--kant); border-radius:16px; padding:14px 16px 12px; overflow:hidden;
-  display:flex; flex-direction:column; min-width:0; border-left:5px solid var(--kant); }
+  display:flex; flex-direction:column; min-width:0; border-left:5px solid var(--kant); container-type:size; }
 .flise[data-str="2x1"], .flise[data-str="2x2"] { grid-column:span min(2, var(--kol)); }
 .flise[data-str="1x2"], .flise[data-str="2x2"] { grid-row:span 2; }
 .flise.s-ok { border-left-color:var(--ok); } .flise.s-advarsel { border-left-color:var(--advarsel); } .flise.s-fejl { border-left-color:var(--fejl); }
@@ -269,8 +269,8 @@ body.nat { filter:brightness(.35); }
 .ikon.s-ok { color:var(--ok); } .ikon.s-advarsel { color:var(--advarsel); } .ikon.s-fejl { color:var(--fejl); }
 .fejltekst { color:var(--svag); font-size:15px; }
 .ur .hoved { display:none; }
-.ur .tid { font-size:clamp(56px, 9vw, 120px); font-weight:700; letter-spacing:-.03em; line-height:1; font-variant-numeric:tabular-nums; }
-.ur .dato { font-size:clamp(18px, 2.2vw, 26px); color:var(--svag); margin-top:6px; text-transform:capitalize; }
+.ur .tid { font-size:clamp(28px, min(26cqi, 52cqh), 150px); font-weight:700; letter-spacing:-.03em; line-height:1; font-variant-numeric:tabular-nums; }
+.ur .dato { font-size:clamp(12px, min(6.5cqi, 11cqh), 28px); color:var(--svag); margin-top:.3em; text-transform:capitalize; }
 .tom { grid-column:1 / -1; display:flex; align-items:center; justify-content:center; color:var(--svag); font-size:18px; text-align:center; }
 /* Redigering */
 .rediger-knap { position:fixed; right:10px; bottom:10px; width:44px; height:44px; border-radius:50%; border:1px solid var(--kant); background:var(--flise);
@@ -555,6 +555,24 @@ function urFlise(boks) {
     timere.push(setInterval(opdater, 1000));
 }
 
+/*
+ * Rækkehøjde: fliserne skal være nogenlunde kvadratiske og fylde skærmen ud i højden.
+ * Liggende tablet: 3 rækker; stående: flere og lavere rækker i stedet for høje, smalle fliser.
+ */
+function tilpasRaekker() {
+    const rod = document.documentElement, cs = getComputedStyle(rod);
+    const gap = parseFloat(cs.getPropertyValue('--gap')) || 12;
+    const kol = parseInt(cs.getPropertyValue('--kol'), 10) || 2;
+    const bredde = document.getElementById('gitter').clientWidth || innerWidth - 2 * gap;
+    const hoejde = innerHeight - 2 * gap;
+    const kolBredde = (bredde - (kol - 1) * gap) / kol;
+    const raekker = Math.max(2, Math.round((hoejde + gap) / (kolBredde * 0.85 + gap)));
+    const h = Math.max(120, (hoejde - (raekker - 1) * gap) / raekker);
+    rod.style.setProperty('--raekke', h.toFixed(1) + 'px');
+}
+addEventListener('resize', tilpasRaekker);
+addEventListener('orientationchange', () => setTimeout(tilpasRaekker, 300));
+
 async function projektFlise(boks, f) {
     const m = await hentManifest(f.p);
     const info = m[f.f];
@@ -743,6 +761,7 @@ document.getElementById('opdater').onclick = () => location.reload();
 // Genindlæs en gang i døgnet (kl. ca. 4) for at rydde op i hukommelsen.
 setTimeout(() => location.reload(), ((28 - new Date().getHours()) % 24 || 24) * 3600000);
 
+tilpasRaekker();
 tegnAlt();
 tjekNat();
 holdVaagen();
