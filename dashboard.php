@@ -277,6 +277,8 @@ body.nat { filter:brightness(.35); }
   color:var(--svag); opacity:.25; font-size:20px; cursor:pointer; z-index:5; }
 .rediger-knap:hover, .rediger-knap:focus { opacity:1; }
 .redigerer .rediger-knap { display:none; }
+.rediger-knap.opdater { right:62px; font-size:20px; }
+.rediger-knap.opdater.alene { right:10px; }
 .bjaelke { display:none; position:sticky; top:0; z-index:10; background:#11151c; border:1px solid var(--kant); border-radius:14px; padding:10px 12px; margin-bottom:var(--gap);
   gap:10px; flex-wrap:wrap; align-items:center; font-size:15px; }
 .redigerer .bjaelke { display:flex; }
@@ -315,6 +317,7 @@ body.nat { filter:brightness(.35); }
     <button type="button" class="primaer" id="gem">Gem</button>
 </div>
 <main class="gitter" id="gitter"></main>
+<button type="button" class="rediger-knap opdater<?= $selvLaast ? ' alene' : '' ?>" id="opdater" title="Opdatér dashboardet" aria-label="Opdatér dashboardet">↻</button>
 <?php if (!$selvLaast): ?>
 <button type="button" class="rediger-knap" id="rediger" title="Redigér dashboard" aria-label="Redigér dashboard">✎</button>
 <?php endif; ?>
@@ -724,7 +727,8 @@ async function holdVaagen() {
 }
 document.addEventListener('visibilitychange', holdVaagen);
 
-setInterval(async () => {
+/* Nyt layout (gemt fra en anden enhed) eller en ny deploy: genindlæs. Tjekkes hvert 30. sekund og når siden bliver synlig igen. */
+async function tjekVersion() {
     if (document.body.classList.contains('redigerer')) return;
     try {
         const u = new URL(BOOT.gemUrl, location.href);
@@ -732,7 +736,10 @@ setInterval(async () => {
         const j = await (await fetch(u, { credentials: 'same-origin', cache: 'no-store' })).json();
         if (j.version && j.version !== BOOT.version) location.reload();
     } catch (e) {}
-}, 60000);
+}
+setInterval(tjekVersion, 30000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') tjekVersion(); });
+document.getElementById('opdater').onclick = () => location.reload();
 // Genindlæs en gang i døgnet (kl. ca. 4) for at rydde op i hukommelsen.
 setTimeout(() => location.reload(), ((28 - new Date().getHours()) % 24 || 24) * 3600000);
 
