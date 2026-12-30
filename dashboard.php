@@ -6,6 +6,7 @@ declare(strict_types=1);
  * Projekterne leverer fliser med dashboard.php i deres rod (se dashboard_lib.php); denne side tegner dem.
  * Kræver en tilmeldt enhed. Valget af fliser gemmes pr. enhed i dashboard-data.php (ikke i databasen).
  * Admin kan redigere en anden enheds dashboard med ?enhed=<id>. ?miljo=test viser testmiljøets fliser.
+ * En enhed kan låses (fx en kiosk-tablet): så har den ingen ✎ og kan ikke gemme. Låsen sættes og fjernes fra en anden enhed.
  */
 
 require_once __DIR__ . '/auth_lib.php';
@@ -110,7 +111,15 @@ uasort($projects, static fn(array $a, array $b): int => strnatcasecmp($a['titel'
 
 $data = dashboard_data_read();
 $layout = (array)($data['enheder'][$targetId] ?? []);
-$layout += ['fliser' => [['p' => '', 'f' => 'ur', 'str' => '2x1', 'titel' => 'Ur']], 'nat' => null, 'rev' => 0];
+$layout += ['fliser' => [['p' => '', 'f' => 'ur', 'str' => '2x1', 'titel' => 'Ur']], 'nat' => null, 'rev' => 0, 'laast' => false];
+/* Den enhed, der bruges lige nu, er låst: ingen redigering herfra. Låsen kan kun ændres fra en anden enhed. */
+$selvLaast = !empty($data['enheder'][$device['EnhedID']]['laast']);
+$andenEnhed = $targetId !== $device['EnhedID'];
+foreach ($devices as $id => $navn) {
+    if (!empty($data['enheder'][$id]['laast'])) {
+        $devices[$id] = $navn . ' (låst)';
+    }
+}
 
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
@@ -132,6 +141,9 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
     $in = json_decode((string)file_get_contents('php://input'), true);
     if (!is_array($in) || !hash_equals($csrf, (string)($in['csrf'] ?? ''))) {
         dashboard_json(400, ['ok' => false, 'fejl' => 'Siden er forældet. Genindlæs og prøv igen.']);
+    }
+    if ($selvLaast) {
+        dashboard_json(403, ['ok' => false, 'fejl' => 'Redigering er låst på denne enhed. Ret dashboardet fra en anden enhed.']);
     }
     $fliser = [];
     foreach (array_slice((array)($in['fliser'] ?? []), 0, DASHBOARD_MAX_FLISER) as $f) {
@@ -159,7 +171,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
     }
     $data = dashboard_data_read();
     $rev = (int)($data['enheder'][$targetId]['rev'] ?? 0) + 1;
-    $data['enheder'][$targetId] = ['fliser' => $fliser, 'nat' => $nat, 'rev' => $rev, 'gemt' => time()];
+    $laast = $andenEnhed ? ($in['laast'] ?? false) === true : !empty($data['enheder'][$targetId]['laast']);
+    $data['enheder'][$targetId] = ['fliser' => $fliser, 'nat' => $nat, 'laast' => $laast, 'rev' => $rev, 'gemt' => time()];
     if (!dashboard_data_write($data)) {
         dashboard_json(500, ['ok' => false, 'fejl' => 'Kunne ikke gemme (kan admin-mappen skrives?).']);
     }
@@ -170,6 +183,7 @@ $boot = [
     'projekter' => array_values($projects),
     'fliser'    => array_values($layout['fliser']),
     'nat'       => $layout['nat'],
+    'laast'     => (bool)$layout['laast'],
     'csrf'      => $csrf,
     'version'   => $version,
     'gemUrl'    => (string)($_SERVER['REQUEST_URI'] ?? ''),
@@ -280,6 +294,9 @@ body.nat { filter:brightness(.35); }
     <select id="nyFlise" aria-label="Flise"><option value="">Henter fliser …</option></select>
     <button type="button" id="tilfoej">Tilføj</button>
     <label>Nat fra <input type="time" id="natFra"> til <input type="time" id="natTil"></label>
+    <?php if ($andenEnhed): ?>
+        <label title="Den valgte enhed får ingen ✎ og kan ikke ændre sit dashboard. Låsen fjernes herfra igen."><input type="checkbox" id="laast"<?= $layout['laast'] ? ' checked' : '' ?>> Lås redigering på enheden</label>
+    <?php endif; ?>
     <?php if ($device['Admin'] && count($devices) > 1): ?>
         <label>Enhed <select id="enhedValg">
             <?php foreach ($devices as $id => $navn): ?>
@@ -294,7 +311,9 @@ body.nat { filter:brightness(.35); }
     <button type="button" class="primaer" id="gem">Gem</button>
 </div>
 <main class="gitter" id="gitter"></main>
+<?php if (!$selvLaast): ?>
 <button type="button" class="rediger-knap" id="rediger" title="Redigér dashboard" aria-label="Redigér dashboard">✎</button>
+<?php endif; ?>
 
 <script>
 'use strict';
@@ -626,7 +645,8 @@ function natFelter() {
     document.getElementById('natFra').value = nat?.fra || '';
     document.getElementById('natTil').value = nat?.til || '';
 }
-document.getElementById('rediger').onclick = () => {
+const redigerKnap = document.getElementById('rediger');
+if (redigerKnap) redigerKnap.onclick = () => {
     backup = { fliser: JSON.parse(JSON.stringify(fliser)), nat };
     document.body.classList.add('redigerer');
     document.body.classList.remove('nat');
@@ -652,7 +672,7 @@ document.getElementById('gem').onclick = async () => {
     besked.textContent = 'Gemmer …';
     try {
         const r = await fetch(BOOT.gemUrl, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ csrf: BOOT.csrf, fliser, nat }) });
+            body: JSON.stringify({ csrf: BOOT.csrf, fliser, nat, laast: !!document.getElementById('laast')?.checked }) });
         const j = await r.json();
         if (!j.ok) throw new Error(j.fejl);
         location.reload();
