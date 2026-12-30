@@ -136,6 +136,10 @@ $version = substr(sha1(filemtime(__FILE__) . '|' . filemtime(__DIR__ . '/dashboa
 if (isset($_GET['version'])) {
     dashboard_json(200, ['version' => $version]);
 }
+/* Friske valgmuligheder til redigeringen: projekter med fliser og hele ikonsættet. */
+if (isset($_GET['valg'])) {
+    dashboard_json(200, ['projekter' => array_values($projects), 'ikoner' => array_map(static fn(array $i): string => $i['svg'], dashboard_ikoner())]);
+}
 
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
     $in = json_decode((string)file_get_contents('php://input'), true);
@@ -318,8 +322,8 @@ body.nat { filter:brightness(.35); }
 <script>
 'use strict';
 const BOOT = <?= json_encode($boot, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP) ?>;
-const projekter = Object.fromEntries(BOOT.projekter.map(p => [p.navn, p]));
-const manifest = {};          // projekt -> { id -> flise }
+let projekter = Object.fromEntries(BOOT.projekter.map(p => [p.navn, p]));
+let manifest = {};            // projekt -> { id -> flise }
 let fliser = BOOT.fliser.map(f => ({ ...f }));
 let nat = BOOT.nat;
 const timere = [];
@@ -621,8 +625,25 @@ function flyt(i, d) {
     [fliser[i], fliser[j]] = [fliser[j], fliser[i]];
     tegnAlt();
 }
+/* Hentes forfra, hver gang der trykkes ✎: nye projekter, fliser og ikoner kommer med uden genindlæsning. */
 async function fyldValg() {
     const sel = document.getElementById('nyFlise');
+    sel.replaceChildren(el('option', '', 'Henter fliser …'));
+    sel.disabled = true;
+    try {
+        const u = new URL(BOOT.gemUrl, location.href);
+        u.searchParams.set('valg', '1');
+        const r = await fetch(u, { credentials: 'same-origin', cache: 'no-store' });
+        const j = await r.json();
+        if (Array.isArray(j.projekter)) {
+            BOOT.projekter = j.projekter;
+            projekter = Object.fromEntries(j.projekter.map(p => [p.navn, p]));
+        }
+        if (j.ikoner) BOOT.ikoner = j.ikoner;
+    } catch (e) { /* behold de kendte projekter */ }
+    manifest = {};
+    await Promise.all(BOOT.projekter.map(p => hentManifest(p.navn)));
+    sel.disabled = false;
     sel.replaceChildren();
     const g0 = el('optgroup'); g0.label = 'Dashboard';
     const ur = el('option', '', 'Ur og dato'); ur.value = JSON.stringify({ p: '', f: 'ur', str: '2x1', titel: 'Ur' });
