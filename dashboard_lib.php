@@ -21,7 +21,7 @@ declare(strict_types=1);
  *
  * Data pr. type (alle felter er valgfri, undtagen dem der er markeret med *):
  *   tal:   vaerdi*, enhed, tekst, status, ikon, detaljer => [['tekst'* => '08:36', 'ikon' => 'solopgang', 'status' => …], …] (højst 4, vises nederst; status farver ikonet)
- *   liste: linjer* => [[tekst*, vaerdi, status, ikon], …]  (højst 8 linjer)
+ *   liste: linjer* => [[tekst*, vaerdi, status, ikon], …]  (højst 16 linjer; det, der ikke er plads til i flisen, skæres fra forneden)
  *   graf:  én serie:      punkter* => [[x* (etiket), y* (tal)], …], form ('linje' | 'soejler'), min, max
  *          flere serier:  x* => [etiket, …], serier* => [[
  *                             'navn' => 'Temperatur', 'enhed' => '°C', 'form' => 'linje' | 'soejler',
@@ -115,7 +115,7 @@ function dashboard_normaliser(string $type, array $d): array
                 throw new InvalidArgumentException('liste kræver linjer');
             }
             $linjer = [];
-            foreach (array_slice(array_values($d['linjer']), 0, 8) as $l) {
+            foreach (array_slice(array_values($d['linjer']), 0, 16) as $l) {
                 $l = is_array($l) ? $l : ['tekst' => $l];
                 $linjer[] = [
                     'tekst'  => dashboard_kort(dashboard_tekst($l['tekst'] ?? ''), 120),
