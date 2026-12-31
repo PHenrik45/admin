@@ -267,6 +267,11 @@ body.nat { filter:brightness(.35); }
 .hoved .titel .ikon { width:16px; height:16px; margin-right:6px; vertical-align:-3px; }
 .linjer .ikon { width:20px; height:20px; margin-right:8px; vertical-align:-4px; color:var(--svag); }
 .ikon.s-ok { color:var(--ok); } .ikon.s-advarsel { color:var(--advarsel); } .ikon.s-fejl { color:var(--fejl); }
+.kan-bladres { cursor:pointer; -webkit-tap-highlight-color:transparent; }
+.kan-bladres:active { transform:scale(.995); }
+.trinprikker { position:absolute; left:0; right:0; bottom:6px; display:flex; justify-content:center; gap:5px; pointer-events:none; }
+.trinprikker i { width:5px; height:5px; border-radius:50%; background:var(--kant); }
+.trinprikker i.aktiv { background:var(--svag); }
 .fejltekst { color:var(--svag); font-size:15px; }
 .ur .hoved { display:none; }
 .ur .tid { font-size:clamp(28px, min(26cqi, 52cqh), 150px); font-weight:700; letter-spacing:-.03em; line-height:1; font-variant-numeric:tabular-nums; }
@@ -586,10 +591,20 @@ async function projektFlise(boks, f) {
     medIkon(titel, info.ikon);
     const url = projekter[f.p].url + '?flise=' + encodeURIComponent(f.f);
     let sidstOk = 0;
+    // Bladring: tryk går et trin frem (og rundt); efter 'tilbage' sekunder uden tryk går flisen til trin 0.
+    const antal = Math.max(1, info.trin || 1);
+    let trin = 0, kald = 0, tilbageTimer = 0, prikker = null;
+    const visPrikker = () => {
+        if (antal < 2) return;
+        if (!prikker) { prikker = el('div', 'trinprikker'); boks.append(prikker); }
+        prikker.replaceChildren(...Array.from({ length: antal }, (_, i) => el('i', i === trin ? 'aktiv' : '')));
+    };
     const hent = async () => {
+        const mit = ++kald;
         try {
-            const r = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+            const r = await fetch(url + (trin ? '&trin=' + trin : ''), { credentials: 'same-origin', cache: 'no-store' });
             const j = await r.json();
+            if (mit !== kald) return;   // et nyere tryk er allerede på vej
             if (!j.ok) throw new Error(j.fejl || 'fejl');
             krop.replaceChildren();
             boks.classList.remove('s-ok', 's-advarsel', 's-fejl', 'forældet');
@@ -600,6 +615,21 @@ async function projektFlise(boks, f) {
             if (!sidstOk) { krop.replaceChildren(el('div', 'fejltekst', 'Ingen data lige nu.')); }
         }
     };
+    if (antal > 1) {
+        boks.classList.add('kan-bladres');
+        visPrikker();
+        boks.addEventListener('click', () => {
+            if (document.body.classList.contains('redigerer')) return;
+            trin = (trin + 1) % antal;
+            visPrikker();
+            hent();
+            clearTimeout(tilbageTimer);
+            if (trin) {
+                tilbageTimer = setTimeout(() => { trin = 0; visPrikker(); hent(); }, (info.tilbage || 15) * 1000);
+                timere.push(tilbageTimer);
+            }
+        });
+    }
     await hent();
     timere.push(setInterval(hent, info.interval * 1000));
     timere.push(setInterval(() => {
