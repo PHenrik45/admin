@@ -272,6 +272,18 @@ body.nat { filter:brightness(.35); }
 .trinprikker { position:absolute; left:0; right:0; bottom:6px; display:flex; justify-content:center; gap:5px; pointer-events:none; }
 .trinprikker i { width:5px; height:5px; border-radius:50%; background:var(--kant); }
 .trinprikker i.aktiv { background:var(--svag); }
+.betjent { cursor:default; border-left-color:var(--neutral); }
+.betjening { display:flex; flex-direction:column; gap:10px; margin-top:6px; min-height:0; }
+.btekst { font-size:17px; }
+.bvalg { display:flex; align-items:center; gap:10px; font-size:15px; color:var(--svag); }
+.bvalg select { flex:1; min-width:0; font:inherit; font-size:17px; color:var(--tekst); background:var(--bg); border:1px solid var(--kant); border-radius:10px; padding:8px 10px; }
+.bknapper { display:flex; flex-wrap:wrap; gap:8px; }
+.bknap { font:inherit; font-size:17px; font-weight:600; color:var(--tekst); background:#24406f; border:0; border-radius:10px; padding:10px 16px; cursor:pointer; display:inline-flex; align-items:center; gap:8px; }
+.bknap .ikon { width:20px; height:20px; }
+.bknap.bekraeft { background:var(--advarsel); color:#111; }
+.bknap.tilbage { background:var(--kant); font-weight:500; }
+.besked { font-size:15px; color:var(--svag); min-height:1.2em; }
+.besked.fejl { color:var(--fejl); }
 .fejltekst { color:var(--svag); font-size:15px; }
 .ur .hoved { display:none; }
 .ur .tid { font-size:clamp(28px, min(26cqi, 52cqh), 150px); font-weight:700; letter-spacing:-.03em; line-height:1; font-variant-numeric:tabular-nums; }
@@ -599,12 +611,14 @@ async function projektFlise(boks, f) {
         if (!prikker) { prikker = el('div', 'trinprikker'); boks.append(prikker); }
         prikker.replaceChildren(...Array.from({ length: antal }, (_, i) => el('i', i === trin ? 'aktiv' : '')));
     };
+    let betjent = false;   // betjeningssiden er åben: almindelige opdateringer venter
     const hent = async () => {
+        if (betjent) return;
         const mit = ++kald;
         try {
             const r = await fetch(url + (trin ? '&trin=' + trin : ''), { credentials: 'same-origin', cache: 'no-store' });
             const j = await r.json();
-            if (mit !== kald) return;   // et nyere tryk er allerede på vej
+            if (mit !== kald || betjent) return;   // et nyere tryk er allerede på vej
             if (!j.ok) throw new Error(j.fejl || 'fejl');
             krop.replaceChildren();
             boks.classList.remove('s-ok', 's-advarsel', 's-fejl', 'forældet');
@@ -615,7 +629,17 @@ async function projektFlise(boks, f) {
             if (!sidstOk) { krop.replaceChildren(el('div', 'fejltekst', 'Ingen data lige nu.')); }
         }
     };
-    if (antal > 1) {
+    if (info.betjening) {
+        boks.classList.add('kan-bladres');
+        const luk = () => { betjent = false; boks.classList.remove('betjent'); hent(); };
+        boks.addEventListener('click', e => {
+            if (betjent || document.body.classList.contains('redigerer')) return;
+            e.stopPropagation();
+            betjent = true;
+            boks.classList.add('betjent');
+            aabnBetjening(boks, krop, projekter[f.p].url + '?flise=' + encodeURIComponent(f.f), luk);
+        });
+    } else if (antal > 1) {
         boks.classList.add('kan-bladres');
         visPrikker();
         boks.addEventListener('click', () => {
@@ -635,6 +659,73 @@ async function projektFlise(boks, f) {
     timere.push(setInterval(() => {
         boks.classList.toggle('forældet', sidstOk > 0 && Date.now() - sidstOk > info.interval * 3000 + 60000);
     }, 30000));
+}
+
+/** Betjeningssiden i en flise: valg sendes med det samme, knapper med bekræftelse kræver to tryk. */
+async function aabnBetjening(boks, krop, url, luk) {
+    let lukTimer = 0;
+    const vent = (sek = 30) => { clearTimeout(lukTimer); lukTimer = setTimeout(slut, sek * 1000); };
+    const slut = () => { clearTimeout(lukTimer); boks.removeEventListener('pointerdown', aktiv); luk(); };
+    const aktiv = () => vent();
+    boks.addEventListener('pointerdown', aktiv);
+    timere.push(lukTimer);
+    const besked = el('div', 'besked');
+    const vis = (tekst, fejl) => { besked.textContent = tekst || ''; besked.classList.toggle('fejl', !!fejl); };
+    const handling = async (navn, vaerdier) => {
+        vis('Et øjeblik …');
+        try {
+            const r = await fetch(url + '&handling=' + encodeURIComponent(navn), { method: 'POST', credentials: 'same-origin', cache: 'no-store',
+                headers: { 'Content-Type': 'application/json', 'X-Dashboard': 'handling' }, body: JSON.stringify({ vaerdier }) });
+            const j = await r.json();
+            if (!j.ok) { vis(j.fejl || 'Det lykkedes ikke.', true); return; }
+            if (j.luk) { vis(j.besked || 'Udført.'); vent(3); return; }
+            await tegn(j.besked || 'Gemt.');
+        } catch (e) { vis('Ingen forbindelse. Prøv igen.', true); }
+    };
+    const tegn = async (beskedTekst) => {
+        let d;
+        try {
+            const r = await fetch(url + '&betjening=1', { credentials: 'same-origin', cache: 'no-store' });
+            const j = await r.json();
+            if (!j.ok) throw new Error(j.fejl);
+            d = j.data;
+        } catch (e) { krop.replaceChildren(el('div', 'fejltekst', 'Betjeningen kan ikke hentes lige nu.')); vent(5); return; }
+        const side = el('div', 'betjening');
+        if (d.tekst) side.append(el('div', 'btekst' + (d.status !== 'neutral' ? ' s-' + d.status : ''), d.tekst));
+        for (const v of d.valg) {
+            const lab = el('label', 'bvalg', v.tekst);
+            const sel = el('select');
+            for (const m of v.muligheder) { const o = el('option', '', m.tekst); o.value = m.vaerdi; o.selected = m.vaerdi === v.valgt; sel.append(o); }
+            sel.addEventListener('change', () => handling(v.handling, { [v.navn]: sel.value }));
+            lab.append(sel); side.append(lab);
+        }
+        const knapper = el('div', 'bknapper');
+        for (const k of d.knapper) {
+            const b = medIkon(el('button', 'bknap', k.tekst), k.ikon);
+            let klar = 0;
+            b.addEventListener('click', () => {
+                if (k.bekraeft && Date.now() - klar > 4000) {
+                    klar = Date.now(); b.classList.add('bekraeft'); b.lastChild.textContent = 'Tryk igen: ' + k.tekst;
+                    setTimeout(() => { b.classList.remove('bekraeft'); b.lastChild.textContent = k.tekst; }, 4000);
+                    return;
+                }
+                klar = 0;
+                const vaerdier = {};
+                side.querySelectorAll('select').forEach((s, i) => { vaerdier[d.valg[i].navn] = s.value; });
+                handling(k.handling, vaerdier);
+            });
+            knapper.append(b);
+        }
+        const tilbage = el('button', 'bknap tilbage', 'Tilbage');
+        tilbage.addEventListener('click', e => { e.stopPropagation(); slut(); });
+        knapper.append(tilbage);
+        side.append(knapper, besked);
+        vis(beskedTekst);
+        krop.replaceChildren(side);
+        vent();
+    };
+    krop.replaceChildren(el('div', 'under', 'Henter betjening …'));
+    await tegn('');
 }
 
 function tegnAlt() {
