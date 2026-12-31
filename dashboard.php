@@ -224,7 +224,11 @@ body.nat { filter:brightness(.35); }
 .flise.s-ok { border-left-color:var(--ok); } .flise.s-advarsel { border-left-color:var(--advarsel); } .flise.s-fejl { border-left-color:var(--fejl); }
 .hoved { display:flex; justify-content:space-between; align-items:baseline; gap:8px; font-size:15px; color:var(--svag); min-width:0; }
 .hoved .titel { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-weight:600; letter-spacing:.01em; }
-.hoved .kilde { font-size:12px; white-space:nowrap; opacity:.7; }
+.hoved .kilde { font-size:12px; white-space:nowrap; opacity:.7; font-variant-numeric:tabular-nums; }
+.hoved .kilde .navn:not(:empty) + .tid::before { content:" · "; }
+.hoved .kilde .tid { opacity:.75; }
+.flise[data-str="1x1"] .hoved .kilde .navn { display:none; }   /* i en lille flise kun tiden */
+.flise[data-str="1x1"] .hoved .kilde .tid::before { content:none; }
 .krop { flex:1; min-height:0; display:flex; flex-direction:column; justify-content:center; }
 .forældet .krop { opacity:.45; }
 .forældet .hoved .kilde::after { content:" · forældet"; color:var(--advarsel); }
@@ -622,6 +626,7 @@ async function projektFlise(boks, f) {
             if (!j.ok) throw new Error(j.fejl || 'fejl');
             krop.replaceChildren();
             boks.classList.remove('s-ok', 's-advarsel', 's-fejl', 'forældet');
+            visTid(boks, j.tid);
             if (j.data.status && j.data.status !== 'neutral') boks.classList.add('s-' + j.data.status);
             (TEGN[info.type] || tegnTekst)(krop, j.data);
             sidstOk = Date.now();
@@ -728,6 +733,17 @@ async function aabnBetjening(boks, krop, url, luk) {
     await tegn('');
 }
 
+/** Sidste opdatering, diskret i hjørnet efter projektnavnet: "Dagen · 10.52". */
+function visTid(boks, tid) {
+    const kilde = boks.querySelector('.hoved .kilde');
+    if (!kilde) return;
+    let t = kilde.querySelector('.tid');
+    if (!t) { t = el('span', 'tid'); kilde.append(t); }
+    const d = tid ? new Date(tid * 1000) : new Date();
+    t.textContent = String(d.getHours()).padStart(2, '0') + '.' + String(d.getMinutes()).padStart(2, '0');
+    t.title = 'Opdateret ' + d.toLocaleString('da-DK');
+}
+
 function tegnAlt() {
     timere.splice(0).forEach(clearInterval);
     gitter.replaceChildren();
@@ -738,7 +754,9 @@ function tegnAlt() {
         const boks = el('section', 'flise');
         boks.dataset.str = f.str;
         const hoved = el('div', 'hoved');
-        hoved.append(el('span', 'titel', f.titel || f.f), el('span', 'kilde', f.p ? (projekter[f.p]?.titel || f.p) : ''));
+        const kilde = el('span', 'kilde');
+        kilde.append(el('span', 'navn', f.p ? (projekter[f.p]?.titel || f.p) : ''));
+        hoved.append(el('span', 'titel', f.titel || f.f), kilde);
         boks.append(hoved, el('div', 'krop'));
         boks.append(styr(i));
         gitter.append(boks);
