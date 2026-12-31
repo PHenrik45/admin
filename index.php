@@ -2986,6 +2986,8 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                 . "        'interval' => 300,        // sekunder mellem opdateringer (mindst 15)\n"
                 . "        'adgang'   => false,      // true: kun for enheder med adgang til projektet\n"
                 . "        'ikon'     => 'temperatur', // valgfrit ikon foran titlen\n"
+                . "        // valgfrit: 'trin' => 7, 'tilbage' => 15 – tryk på flisen bladrer trin 0…6, og efter 15 sek. går den tilbage til trin 0.\n"
+                . "        // Så får data-funktionen trinnet som 2. argument: function (?array \$bruger, int \$trin): array\n"
                 . "        'data'     => function (?array \$bruger): array {   // \$bruger = adgang_bruger(), null for ukendt enhed\n"
                 . "            return ['vaerdi' => 21.5, 'enhed' => '°C', 'tekst' => 'Stuen', 'status' => 'ok', 'ikon' => 'temperatur'];\n"
                 . "        },\n"

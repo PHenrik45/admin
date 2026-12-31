@@ -14,6 +14,9 @@ declare(strict_types=1);
  *           'str'      => '1x1',          // 1x1 | 2x1 | 1x2 | 2x2 (bredde x højde)
  *           'interval' => 60,             // sekunder mellem opdateringer (min. 15)
  *           'ikon'     => 'lyn',          // valgfrit ikon foran titlen (navn fra det fælles ikonsæt)
+ *           'trin'     => 7,              // valgfrit: tryk på flisen bladrer trin 0 … trin-1 (og rundt igen)
+ *           'tilbage'  => 15,             // sekunder efter sidste tryk, før flisen går tilbage til trin 0
+ *           // data-funktionen får trinnet som 2. argument: function (?array $bruger, int $trin): array
  *           'adgang'   => true,           // kræver adgang til projektet (standard: false)
  *           'data'     => fn(?array $bruger): array => ['vaerdi' => '1,8', 'enhed' => 'kW'],
  *       ],
@@ -201,6 +204,12 @@ function dashboard_normaliser(string $type, array $d): array
 }
 
 /** Projektets fliser: svarer på ?liste og ?flise=<id> og stopper scriptet. */
+/** Antal trin, man kan bladre i ved at trykke på flisen (1 = ingen bladring). */
+function dashboard_trin_antal(array $f): int
+{
+    return max(1, min(31, (int)($f['trin'] ?? 1)));
+}
+
 function dashboard_fliser(array $fliser): never
 {
     $bruger = adgang_bruger();
@@ -229,6 +238,8 @@ function dashboard_fliser(array $fliser): never
                 'str'      => in_array($f['str'] ?? '', DASHBOARD_STR, true) ? $f['str'] : '1x1',
                 'interval' => max(15, (int)($f['interval'] ?? 300)),
                 'ikon'     => dashboard_ikon($f['ikon'] ?? null),
+                'trin'     => dashboard_trin_antal($f),
+                'tilbage'  => max(3, min(600, (int)($f['tilbage'] ?? 15))),
             ];
         }
         [$projekt] = adgang_detect_project();
@@ -241,7 +252,8 @@ function dashboard_fliser(array $fliser): never
     $f = $synlige[$id];
     $type = in_array($f['type'] ?? '', DASHBOARD_TYPER, true) ? $f['type'] : 'tekst';
     try {
-        $data = ($f['data'])($bruger);
+        $trin = filter_var($_GET['trin'] ?? 0, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0, 'max_range' => dashboard_trin_antal($f) - 1]]);
+        $data = ($f['data'])($bruger, $trin === false ? 0 : $trin);
         if (!is_array($data)) {
             throw new UnexpectedValueException('data skal returnere et array');
         }
