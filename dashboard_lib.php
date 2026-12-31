@@ -19,8 +19,20 @@ declare(strict_types=1);
  *           // data-funktionen får trinnet som 2. argument: function (?array $bruger, int $trin): array
  *           'adgang'   => true,           // kræver adgang til projektet (standard: false)
  *           'data'     => fn(?array $bruger): array => ['vaerdi' => '1,8', 'enhed' => 'kW'],
+ *           // valgfrit: tryk på flisen åbner en betjeningsside (se "Betjening" herunder)
+ *           'betjening' => fn(?array $bruger): array => [...],
+ *           'handling'  => fn(?array $bruger, string $handling, array $vaerdier): array => [...],
  *       ],
  *   ]);
+ *
+ * Betjening (kræver altid adgang til projektet, også hvis flisen ikke gør):
+ *   betjening returnerer: tekst, status, valg => [[navn*, tekst*, valgt, muligheder* => [[vaerdi*, tekst*], …], handling*], …],
+ *                         knapper => [[handling*, tekst*, ikon, bekraeft (true = kræver et ekstra tryk)], …]
+ *   Et valg sender sin handling med det samme, når det ændres: handling($bruger, 'scenarie', ['scenarie' => '3']).
+ *   En knap sender sin handling med alle valgenes værdier.
+ *   handling returnerer ['besked' => 'Gemt.', 'luk' => true] (luk = gå tilbage til flisen). Kast DashboardFejl('…')
+ *   for en fejl, brugeren skal se. Andre fejl vises som "Det lykkedes ikke".
+ *   Flisen går selv tilbage efter 30 sekunder uden tryk.
  *
  * Data pr. type (alle felter er valgfri, undtagen dem der er markeret med *):
  *   tal:   vaerdi*, enhed, tekst, status, ikon, detaljer => [['tekst'* => '08:36', 'ikon' => 'solopgang', 'status' => …], …] (højst 4, vises nederst; status farver ikonet)
@@ -56,6 +68,9 @@ const DASHBOARD_TYPER = ['tal', 'liste', 'graf', 'tekst'];
 const DASHBOARD_FARVER = ['blaa', 'orange', 'groen', 'gul', 'roed', 'lilla', 'cyan', 'graa'];
 const DASHBOARD_STR = ['1x1', '2x1', '1x2', '2x2'];
 const DASHBOARD_STATUS = ['ok', 'advarsel', 'fejl', 'neutral'];
+
+/** En fejl i en handling, hvis tekst vises for brugeren på dashboardet. */
+class DashboardFejl extends RuntimeException {}
 
 function dashboard_json(int $status, array $data): never
 {
@@ -204,6 +219,71 @@ function dashboard_normaliser(string $type, array $d): array
 }
 
 /** Projektets fliser: svarer på ?liste og ?flise=<id> og stopper scriptet. */
+/** Betjeningssiden (GET ?flise=id&betjening) og handlinger (POST ?flise=id&handling=navn). */
+function dashboard_betjening(string $id, array $f, ?array $bruger, bool $harAdgang): never
+{
+    if (!$harAdgang || !is_callable($f['betjening'] ?? null) || !is_callable($f['handling'] ?? null)) {
+        dashboard_json(403, ['ok' => false, 'fejl' => 'Ingen adgang']);
+    }
+    $handling = $_GET['handling'] ?? null;
+    try {
+        if ($handling === null) {
+            dashboard_json(200, ['ok' => true, 'data' => dashboard_betjening_normaliser(($f['betjening'])($bruger))]);
+        }
+        // Kun dashboardet på samme side må udføre handlinger: POST med egen header (kræver CORS fra andre sider).
+        $site = $_SERVER['HTTP_SEC_FETCH_SITE'] ?? 'same-origin';
+        $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
+        $host = $_SERVER['HTTP_HOST'] ?? '';
+        if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || ($_SERVER['HTTP_X_DASHBOARD'] ?? '') !== 'handling'
+            || $site !== 'same-origin' || ($origin !== '' && parse_url($origin, PHP_URL_HOST) !== explode(':', $host)[0])
+            || !is_string($handling) || !preg_match('/^[a-z0-9_-]{1,40}$/i', $handling)) {
+            dashboard_json(400, ['ok' => false, 'fejl' => 'Ugyldig handling']);
+        }
+        $krop = json_decode((string)file_get_contents('php://input'), true);
+        $vaerdier = [];
+        foreach ((array)($krop['vaerdier'] ?? []) as $k => $v) {
+            if (is_string($k) && preg_match('/^[a-z0-9_-]{1,40}$/i', $k) && is_scalar($v)) {
+                $vaerdier[$k] = dashboard_kort((string)$v, 200);
+            }
+        }
+        $svar = ($f['handling'])($bruger, $handling, $vaerdier);
+        dashboard_json(200, ['ok' => true, 'besked' => dashboard_kort(dashboard_tekst($svar['besked'] ?? ''), 200), 'luk' => !empty($svar['luk'])]);
+    } catch (DashboardFejl $e) {
+        dashboard_json(200, ['ok' => false, 'fejl' => dashboard_kort($e->getMessage(), 300)]);
+    } catch (Throwable $e) {
+        error_log('dashboard ' . $id . ' betjening: ' . $e->getMessage());
+        dashboard_json(500, ['ok' => false, 'fejl' => 'Det lykkedes ikke.']);
+    }
+}
+
+function dashboard_betjening_normaliser(array $d): array
+{
+    $navn = static fn($v): bool => is_string($v) && (bool)preg_match('/^[a-z0-9_-]{1,40}$/i', $v);
+    $valg = [];
+    foreach (array_slice(array_values((array)($d['valg'] ?? [])), 0, 4) as $v) {
+        if (!is_array($v) || !$navn($v['navn'] ?? null) || !$navn($v['handling'] ?? null)) {
+            continue;
+        }
+        $mul = [];
+        foreach (array_slice(array_values((array)($v['muligheder'] ?? [])), 0, 40) as $m) {
+            if (is_array($m) && isset($m['vaerdi'])) {
+                $mul[] = ['vaerdi' => dashboard_kort((string)$m['vaerdi'], 100), 'tekst' => dashboard_kort(dashboard_tekst($m['tekst'] ?? $m['vaerdi']), 60)];
+            }
+        }
+        $valg[] = ['navn' => $v['navn'], 'handling' => $v['handling'], 'tekst' => dashboard_kort(dashboard_tekst($v['tekst'] ?? ''), 40),
+            'valgt' => dashboard_kort((string)($v['valgt'] ?? ''), 100), 'muligheder' => $mul];
+    }
+    $knapper = [];
+    foreach (array_slice(array_values((array)($d['knapper'] ?? [])), 0, 4) as $k) {
+        if (is_array($k) && $navn($k['handling'] ?? null)) {
+            $knapper[] = ['handling' => $k['handling'], 'tekst' => dashboard_kort(dashboard_tekst($k['tekst'] ?? $k['handling']), 40),
+                'ikon' => dashboard_ikon($k['ikon'] ?? null), 'bekraeft' => !empty($k['bekraeft'])];
+        }
+    }
+    return ['tekst' => dashboard_kort(dashboard_tekst($d['tekst'] ?? ''), 200), 'status' => dashboard_status($d['status'] ?? null),
+        'valg' => $valg, 'knapper' => $knapper];
+}
+
 /** Antal trin, man kan bladre i ved at trykke på flisen (1 = ingen bladring). */
 function dashboard_trin_antal(array $f): int
 {
@@ -240,6 +320,7 @@ function dashboard_fliser(array $fliser): never
                 'ikon'     => dashboard_ikon($f['ikon'] ?? null),
                 'trin'     => dashboard_trin_antal($f),
                 'tilbage'  => max(3, min(600, (int)($f['tilbage'] ?? 15))),
+                'betjening' => $harAdgang && is_callable($f['betjening'] ?? null) && is_callable($f['handling'] ?? null),
             ];
         }
         [$projekt] = adgang_detect_project();
@@ -250,6 +331,9 @@ function dashboard_fliser(array $fliser): never
         dashboard_json(isset($fliser[$id]) ? 403 : 404, ['ok' => false, 'fejl' => isset($fliser[$id]) ? 'Ingen adgang' : 'Ukendt flise']);
     }
     $f = $synlige[$id];
+    if (isset($_GET['betjening']) || isset($_GET['handling'])) {
+        dashboard_betjening($id, $f, $bruger, $harAdgang);
+    }
     $type = in_array($f['type'] ?? '', DASHBOARD_TYPER, true) ? $f['type'] : 'tekst';
     try {
         $trin = filter_var($_GET['trin'] ?? 0, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0, 'max_range' => dashboard_trin_antal($f) - 1]]);
