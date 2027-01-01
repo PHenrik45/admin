@@ -341,7 +341,8 @@ function dashboard_fliser(array $fliser): never
         if (!is_array($data)) {
             throw new UnexpectedValueException('data skal returnere et array');
         }
-        dashboard_json(200, ['ok' => true, 'tid' => time(), 'data' => dashboard_normaliser($type, $data)]);
+        // type med i svaret, så et åbent dashboard tegner rigtigt, hvis projektet har skiftet flisens type
+        dashboard_json(200, ['ok' => true, 'tid' => time(), 'type' => $type, 'data' => dashboard_normaliser($type, $data)]);
     } catch (Throwable $e) {
         error_log('dashboard ' . $id . ': ' . $e->getMessage());
         dashboard_json(500, ['ok' => false, 'fejl' => 'Kunne ikke hente data']);
