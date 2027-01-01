@@ -628,6 +628,7 @@ async function projektFlise(boks, f) {
             boks.classList.remove('s-ok', 's-advarsel', 's-fejl', 'forældet');
             visTid(boks, j.tid);
             if (j.data.status && j.data.status !== 'neutral') boks.classList.add('s-' + j.data.status);
+            if (j.type && j.type !== info.type) info.type = j.type;   // projektet har skiftet flisens type siden sidelæsningen
             (TEGN[info.type] || tegnTekst)(krop, j.data);
             sidstOk = Date.now();
         } catch (e) {
