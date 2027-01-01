@@ -71,6 +71,8 @@ function dashboard_ikoner_grund(): array
         'slukket'         => ['Slukket (tænd/sluk-symbol med streg over)', '<path d="M12 2v6"/><path d="M18.4 6.6a9 9 0 0 1 1.8 9.9M16 19.9A9 9 0 0 1 5.6 6.6"/><path d="m2 2 20 20"/>'],
         'timeglas'        => ['Venter / planlagt start', '<path d="M5 2h14M5 22h14"/><path d="M17 2v4.2a2 2 0 0 1-.6 1.4L12 12l-4.4-4.4A2 2 0 0 1 7 6.2V2"/><path d="M7 22v-4.2a2 2 0 0 1 .6-1.4L12 12l4.4 4.4a2 2 0 0 1 .6 1.4V22"/>'],
         'afspil'          => ['Kører / i gang', '<path d="M7 4v16l13-8Z"/>'],
+        'opdater'         => ['Opdatér / hent igen', '<path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M8 16H3v5"/>'],
+        'tilbage'         => ['Tilbage', '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>'],
         'ur'              => ['Tid / varighed', '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>'],
         'kalender'        => ['Dato / kalender', '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>'],
         'opgave'          => ['Opgave / afkrydset', '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="m9 12 2 2 4-4"/>'],

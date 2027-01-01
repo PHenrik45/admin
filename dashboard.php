@@ -284,6 +284,9 @@ body.nat { filter:brightness(.35); }
 .bknapper { display:flex; flex-wrap:wrap; gap:8px; }
 .bknap { font:inherit; font-size:17px; font-weight:600; color:var(--tekst); background:#24406f; border:0; border-radius:10px; padding:10px 16px; cursor:pointer; display:inline-flex; align-items:center; gap:8px; }
 .bknap .ikon { width:20px; height:20px; }
+.bknap.kunikon { padding:10px 14px; }
+.bknap.kunikon .ikon { width:24px; height:24px; }
+.bknap .tryk { font-size:15px; }
 .bknap.bekraeft { background:var(--advarsel); color:#111; }
 .bknap.tilbage { background:var(--kant); font-weight:500; }
 .besked { font-size:15px; color:var(--svag); min-height:1.2em; }
@@ -667,6 +670,15 @@ async function projektFlise(boks, f) {
     }, 30000));
 }
 
+/** Knap med kun ikon (teksten som tooltip og til skærmlæsere); uden kendt ikon vises teksten. */
+function ikonKnap(tekst, navn) {
+    const b = el('button', 'bknap');
+    const i = ikon(navn);
+    if (i) { b.append(i); b.classList.add('kunikon'); b.title = tekst; b.setAttribute('aria-label', tekst); }
+    else b.textContent = tekst;
+    return b;
+}
+
 /** Betjeningssiden i en flise: valg sendes med det samme, knapper med bekræftelse kræver to tryk. */
 async function aabnBetjening(boks, krop, url, luk) {
     let lukTimer = 0;
@@ -707,12 +719,13 @@ async function aabnBetjening(boks, krop, url, luk) {
         }
         const knapper = el('div', 'bknapper');
         for (const k of d.knapper) {
-            const b = medIkon(el('button', 'bknap', k.tekst), k.ikon);
+            const b = ikonKnap(k.tekst, k.ikon);
             let klar = 0;
             b.addEventListener('click', () => {
                 if (k.bekraeft && Date.now() - klar > 4000) {
-                    klar = Date.now(); b.classList.add('bekraeft'); b.lastChild.textContent = 'Tryk igen: ' + k.tekst;
-                    setTimeout(() => { b.classList.remove('bekraeft'); b.lastChild.textContent = k.tekst; }, 4000);
+                    klar = Date.now(); b.classList.add('bekraeft');
+                    const tryk = el('span', 'tryk', 'Tryk igen'); b.append(tryk);
+                    setTimeout(() => { b.classList.remove('bekraeft'); tryk.remove(); }, 4000);
                     return;
                 }
                 klar = 0;
@@ -722,7 +735,8 @@ async function aabnBetjening(boks, krop, url, luk) {
             });
             knapper.append(b);
         }
-        const tilbage = el('button', 'bknap tilbage', 'Tilbage');
+        const tilbage = ikonKnap('Tilbage', 'tilbage');
+        tilbage.classList.add('tilbage');
         tilbage.addEventListener('click', e => { e.stopPropagation(); slut(); });
         knapper.append(tilbage);
         side.append(knapper, besked);
