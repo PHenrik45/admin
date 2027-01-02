@@ -33,6 +33,8 @@ declare(strict_types=1);
  *   handling returnerer ['besked' => 'Gemt.', 'luk' => true] (luk = gå tilbage til flisen). Kast DashboardFejl('…')
  *   for en fejl, brugeren skal se. Andre fejl vises som "Det lykkedes ikke".
  *   Flisen går selv tilbage efter 30 sekunder uden tryk.
+ *   'knap' => ['handling' => 'opdater', 'tekst' => 'Opdatér status', 'ikon' => 'opdater'] giver en lille ikonknap nederst til højre
+ *   på flisens forside, der udfører handlingen (uden værdier) og derefter henter flisens data igen.
  *
  * Data pr. type (alle felter er valgfri, undtagen dem der er markeret med *):
  *   tal:   vaerdi*, enhed, tekst, status, ikon, detaljer => [['tekst'* => '08:36', 'ikon' => 'solopgang', 'status' => …], …] (højst 4, vises nederst; status farver ikonet)
@@ -256,6 +258,15 @@ function dashboard_betjening(string $id, array $f, ?array $bruger, bool $harAdga
     }
 }
 
+/** Knap på flisens forside (fx "opdatér"): ['handling' => 'opdater', 'tekst' => 'Opdatér status', 'ikon' => 'opdater']. */
+function dashboard_hurtigknap(mixed $k): ?array
+{
+    if (!is_array($k) || !is_string($k['handling'] ?? null) || !preg_match('/^[a-z0-9_-]{1,40}$/i', $k['handling'])) {
+        return null;
+    }
+    return ['handling' => $k['handling'], 'tekst' => dashboard_kort(dashboard_tekst($k['tekst'] ?? $k['handling']), 40), 'ikon' => dashboard_ikon($k['ikon'] ?? null)];
+}
+
 function dashboard_betjening_normaliser(array $d): array
 {
     $navn = static fn($v): bool => is_string($v) && (bool)preg_match('/^[a-z0-9_-]{1,40}$/i', $v);
@@ -321,6 +332,7 @@ function dashboard_fliser(array $fliser): never
                 'trin'     => dashboard_trin_antal($f),
                 'tilbage'  => max(3, min(600, (int)($f['tilbage'] ?? 15))),
                 'betjening' => $harAdgang && is_callable($f['betjening'] ?? null) && is_callable($f['handling'] ?? null),
+                'knap'      => $harAdgang && is_callable($f['handling'] ?? null) ? dashboard_hurtigknap($f['knap'] ?? null) : null,
             ];
         }
         [$projekt] = adgang_detect_project();

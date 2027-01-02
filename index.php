@@ -2994,6 +2994,7 @@ if ($isAuthorized && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gene
                 . "        //     'knapper' => [['handling' => 'start', 'tekst' => 'Start nu', 'ikon' => 'afspil', 'bekraeft' => true]]],\n"
                 . "        // 'handling'  => function (?array \$bruger, string \$handling, array \$vaerdier): array { … return ['besked' => 'Gemt.', 'luk' => false]; },\n"
                 . "        //     Kast DashboardFejl('tekst') for en fejl, brugeren skal se. Se dashboard_lib.php for detaljer.\n"
+                . "        // 'knap' => ['handling' => 'opdater', 'tekst' => 'Opdatér status', 'ikon' => 'opdater'] – lille ikonknap på flisens forside\n"
                 . "        'data'     => function (?array \$bruger): array {   // \$bruger = adgang_bruger(), null for ukendt enhed\n"
                 . "            return ['vaerdi' => 21.5, 'enhed' => '°C', 'tekst' => 'Stuen', 'status' => 'ok', 'ikon' => 'temperatur'];\n"
                 . "        },\n"

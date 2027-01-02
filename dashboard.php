@@ -287,6 +287,13 @@ body.nat { filter:brightness(.35); }
 .bknap.kunikon { padding:12px 18px; min-width:56px; min-height:48px; justify-content:center; }
 .bknap.kunikon .ikon { width:24px; height:24px; }
 .bknap .tryk { font-size:15px; }
+.hurtigknap { position:absolute; right:10px; bottom:10px; background:var(--kant); min-width:48px; min-height:44px; padding:10px 12px; }
+.betjent .hurtigknap, .redigerer .hurtigknap { display:none; }
+.hurtigknap.arbejder .ikon { animation:drej 1s linear infinite; }
+@keyframes drej { to { transform:rotate(360deg); } }
+.hurtigbesked { position:absolute; left:16px; right:70px; bottom:14px; font-size:14px; color:var(--svag); background:var(--flise); opacity:0; transition:opacity .2s; pointer-events:none; }
+.hurtigbesked.vis { opacity:1; }
+.hurtigbesked.fejl { color:var(--fejl); }
 .bknap.bekraeft { background:var(--advarsel); color:#111; }
 .bknap.tilbage { background:var(--kant); font-weight:500; margin-left:auto; }   /* tilbage helt til højre, væk fra handlingerne */
 .besked { font-size:15px; color:var(--svag); min-height:1.2em; }
@@ -638,6 +645,27 @@ async function projektFlise(boks, f) {
             if (!sidstOk) { krop.replaceChildren(el('div', 'fejltekst', 'Ingen data lige nu.')); }
         }
     };
+    if (info.knap) {
+        // Hurtigknap på forsiden: udfører handlingen og henter flisen igen, uden at åbne betjeningen.
+        const k = ikonKnap(info.knap.tekst, info.knap.ikon);
+        k.classList.add('hurtigknap');
+        const besked = el('div', 'hurtigbesked');
+        let beskedTimer = 0;
+        const vis = (t, fejl) => { besked.textContent = t; besked.classList.toggle('fejl', !!fejl); besked.classList.add('vis');
+            clearTimeout(beskedTimer); beskedTimer = setTimeout(() => besked.classList.remove('vis'), 4000); };
+        k.addEventListener('click', async e => {
+            e.stopPropagation();
+            if (betjent || k.disabled || document.body.classList.contains('redigerer')) return;
+            k.disabled = true; k.classList.add('arbejder');
+            try {
+                const j = await sendHandling(projekter[f.p].url + '?flise=' + encodeURIComponent(f.f), info.knap.handling, {});
+                vis(j.ok ? (j.besked || 'Udført.') : (j.fejl || 'Det lykkedes ikke.'), !j.ok);
+                await hent();
+            } catch (err) { vis('Ingen forbindelse. Prøv igen.', true); }
+            k.disabled = false; k.classList.remove('arbejder');
+        });
+        boks.append(k, besked);
+    }
     if (info.betjening) {
         boks.classList.add('kan-bladres');
         const luk = () => { betjent = false; boks.classList.remove('betjent'); hent(); };
@@ -670,6 +698,13 @@ async function projektFlise(boks, f) {
     }, 30000));
 }
 
+/** Sender en handling til projektets dashboard.php (POST med X-Dashboard-headeren). */
+async function sendHandling(url, navn, vaerdier) {
+    const r = await fetch(url + '&handling=' + encodeURIComponent(navn), { method: 'POST', credentials: 'same-origin', cache: 'no-store',
+        headers: { 'Content-Type': 'application/json', 'X-Dashboard': 'handling' }, body: JSON.stringify({ vaerdier }) });
+    return r.json();
+}
+
 /** Knap med kun ikon (teksten som tooltip og til skærmlæsere); uden kendt ikon vises teksten. */
 function ikonKnap(tekst, navn) {
     const b = el('button', 'bknap');
@@ -692,9 +727,7 @@ async function aabnBetjening(boks, krop, url, luk) {
     const handling = async (navn, vaerdier) => {
         vis('Et øjeblik …');
         try {
-            const r = await fetch(url + '&handling=' + encodeURIComponent(navn), { method: 'POST', credentials: 'same-origin', cache: 'no-store',
-                headers: { 'Content-Type': 'application/json', 'X-Dashboard': 'handling' }, body: JSON.stringify({ vaerdier }) });
-            const j = await r.json();
+            const j = await sendHandling(url, navn, vaerdier);
             if (!j.ok) { vis(j.fejl || 'Det lykkedes ikke.', true); return; }
             if (j.luk) { vis(j.besked || 'Udført.'); vent(3); return; }
             await tegn(j.besked || 'Gemt.');
