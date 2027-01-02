@@ -261,8 +261,8 @@ body.nat { filter:brightness(.35); }
 .graf .yakse .maal { position:static; visibility:hidden; display:block; height:0; padding:0 6px; transform:none; }
 .graf .yenhed { font-size:11px; color:var(--svag); padding-bottom:6px; white-space:nowrap; }
 .graf .yenhed.hoejre { text-align:right; }
-.graf .ikonraekke { position:relative; height:24px; margin-bottom:2px; }
-.graf .ikonraekke .ikon { position:absolute; top:0; width:22px; height:22px; transform:translateX(-50%); color:var(--svag); }
+.graf .ikonraekke { position:relative; height:34px; margin-bottom:2px; }
+.graf .ikonraekke .ikon { position:absolute; top:0; width:32px; height:32px; transform:translateX(-50%); stroke-width:2.2; }
 .graf .akse { display:flex; justify-content:space-between; font-size:12px; color:var(--svag); margin-top:3px; }
 .detaljer { display:flex; flex-wrap:wrap; gap:4px 18px; margin-top:10px; font-size:clamp(14px, 1.5vw, 18px); color:var(--tekst); font-variant-numeric:tabular-nums; }
 .detalje { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
@@ -272,6 +272,18 @@ body.nat { filter:brightness(.35); }
 .tekststor .ikon { width:1.15em; height:1.15em; margin-right:.3em; vertical-align:-.2em; color:var(--svag); }
 .hoved .titel .ikon { width:16px; height:16px; margin-right:6px; vertical-align:-3px; }
 .linjer .ikon { width:20px; height:20px; margin-right:8px; vertical-align:-4px; color:var(--svag); }
+/* Vejrsymboler i farver: sol gul, måne lys, skyer grå, regn blå, slud/sne lyseblå/hvid, torden lilla */
+svg.ikon[data-vejr="klart"], svg.ikon[data-vejr="letskyet"] { color:#f5c542; }
+svg.ikon[data-vejr="delvisskyet"] { color:#e3c770; }
+svg.ikon[data-vejr$="-nat"] { color:#e8dca0; }
+svg.ikon[data-vejr="overskyet"] { color:#c3cad6; }
+svg.ikon[data-vejr="taage"] { color:#8f98a8; }
+svg.ikon[data-vejr="letregn"], svg.ikon[data-vejr^="regnbyger"] { color:#6aa8ff; }
+svg.ikon[data-vejr="regn"] { color:#4f8cff; }
+svg.ikon[data-vejr="kraftigregn"] { color:#2f6fff; }
+svg.ikon[data-vejr="slud"] { color:#6fd3e6; }
+svg.ikon[data-vejr="sne"], svg.ikon[data-vejr="snebyger"] { color:#e6f4ff; }
+svg.ikon[data-vejr="torden"] { color:#b88cff; }
 .ikon.s-ok { color:var(--ok); } .ikon.s-advarsel { color:var(--advarsel); } .ikon.s-fejl { color:var(--fejl); }
 .kan-bladres { cursor:pointer; -webkit-tap-highlight-color:transparent; }
 .kan-bladres:active { transform:scale(.995); }
@@ -378,6 +390,7 @@ function ikon(navn, status) {
     const e = document.createElementNS(NS, 'svg');
     e.setAttribute('viewBox', '0 0 24 24');
     e.setAttribute('class', 'ikon' + (status && status !== 'neutral' ? ' s-' + status : ''));
+    if (!status || status === 'neutral') e.dataset.vejr = navn;   // vejrsymboler får farve i CSS (ukendte navne påvirkes ikke)
     e.setAttribute('aria-hidden', 'true');
     e.innerHTML = svg;
     return e;
