@@ -281,14 +281,14 @@ body.nat { filter:brightness(.35); }
 .btekst { font-size:17px; }
 .bvalg { display:flex; align-items:center; gap:10px; font-size:15px; color:var(--svag); }
 .bvalg select { flex:1; min-width:0; font:inherit; font-size:17px; color:var(--tekst); background:var(--bg); border:1px solid var(--kant); border-radius:10px; padding:8px 10px; }
-.bknapper { display:flex; flex-wrap:wrap; gap:8px; }
+.bknapper { display:flex; flex-wrap:wrap; gap:14px 24px; }   /* god afstand, så man ikke rammer forkert på en tablet */
 .bknap { font:inherit; font-size:17px; font-weight:600; color:var(--tekst); background:#24406f; border:0; border-radius:10px; padding:10px 16px; cursor:pointer; display:inline-flex; align-items:center; gap:8px; }
 .bknap .ikon { width:20px; height:20px; }
-.bknap.kunikon { padding:10px 14px; }
+.bknap.kunikon { padding:12px 18px; min-width:56px; min-height:48px; justify-content:center; }
 .bknap.kunikon .ikon { width:24px; height:24px; }
 .bknap .tryk { font-size:15px; }
 .bknap.bekraeft { background:var(--advarsel); color:#111; }
-.bknap.tilbage { background:var(--kant); font-weight:500; }
+.bknap.tilbage { background:var(--kant); font-weight:500; margin-left:auto; }   /* tilbage helt til højre, væk fra handlingerne */
 .besked { font-size:15px; color:var(--svag); min-height:1.2em; }
 .besked.fejl { color:var(--fejl); }
 .fejltekst { color:var(--svag); font-size:15px; }
