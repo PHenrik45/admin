@@ -261,6 +261,8 @@ body.nat { filter:brightness(.35); }
 .graf .yakse .maal { position:static; visibility:hidden; display:block; height:0; padding:0 6px; transform:none; }
 .graf .yenhed { font-size:11px; color:var(--svag); padding-bottom:6px; white-space:nowrap; }
 .graf .yenhed.hoejre { text-align:right; }
+.graf .ikonraekke { position:relative; height:24px; margin-bottom:2px; }
+.graf .ikonraekke .ikon { position:absolute; top:0; width:22px; height:22px; transform:translateX(-50%); color:var(--svag); }
 .graf .akse { display:flex; justify-content:space-between; font-size:12px; color:var(--svag); margin-top:3px; }
 .detaljer { display:flex; flex-wrap:wrap; gap:4px 18px; margin-top:10px; font-size:clamp(14px, 1.5vw, 18px); color:var(--tekst); font-variant-numeric:tabular-nums; }
 .detalje { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
@@ -558,6 +560,20 @@ function tegnGraf(krop, d) {
     };
     if (d.akser) {
         plot.append(el('div', 'yenhed venstre', akser.venstre?.enhed || ''), el('div'), el('div', 'yenhed hoejre', akser.hoejre?.enhed || ''));
+    }
+    if (d.ikoner && n > 0) {
+        // Ikonrække over grafen, på samme x som punkterne; ved mange punkter kun hvert 3. (højst ca. 10)
+        const hvert = Math.max(1, Math.ceil(n / 10));
+        const raekke = el('div', 'ikonraekke');
+        d.ikoner.forEach((navn, i) => {
+            if (i % hvert || !navn) return;
+            const ik = ikon(navn);
+            if (!ik) return;
+            ik.style.left = X(i) + '%';
+            raekke.append(ik);
+        });
+        plot.append(el('div'), raekke, el('div'));
+        plot.style.gridTemplateRows = (d.akser ? 'auto ' : '') + 'auto 1fr' + (n > 1 ? ' auto' : '');
     }
     const flade = el('div', 'flade'); flade.append(svg);
     plot.append(akseKolonne('venstre'), flade, akseKolonne('hoejre'));

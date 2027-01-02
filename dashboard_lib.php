@@ -39,6 +39,8 @@ declare(strict_types=1);
  * Data pr. type (alle felter er valgfri, undtagen dem der er markeret med *):
  *   tal:   vaerdi*, enhed, tekst, status, ikon, detaljer => [['tekst'* => '08:36', 'ikon' => 'solopgang', 'status' => …], …] (højst 4, vises nederst; status farver ikonet)
  *   liste: linjer* => [[tekst*, vaerdi, status, ikon], …]  (højst 16 linjer; det, der ikke er plads til i flisen, skæres fra forneden)
+ *   Data må have 'type' => 'liste' osv., så et trin vises som en anden type end flisens egen.
+ *   graf:  ikoner => [ikon, …] (valgfrit, ét pr. x-værdi; vises i en række over grafen, fx vejrsymboler)
  *   graf:  én serie:      punkter* => [[x* (etiket), y* (tal)], …], form ('linje' | 'soejler'), min, max
  *          flere serier:  x* => [etiket, …], serier* => [[
  *                             'navn' => 'Temperatur', 'enhed' => '°C', 'form' => 'linje' | 'soejler',
@@ -208,6 +210,13 @@ function dashboard_normaliser(string $type, array $d): array
                 'status'  => dashboard_status($d['status'] ?? null),
                 'ikon'    => dashboard_ikon($d['ikon'] ?? null),
             ];
+            // Valgfri ikoner over grafen, ét pr. x-værdi (fx vejrsymboler pr. time); tomme springes over
+            if (is_array($d['ikoner'] ?? null)) {
+                $ikoner = array_map(static fn($v) => dashboard_ikon($v), array_pad(array_slice(array_values($d['ikoner']), 0, count($x)), count($x), ''));
+                if (array_filter($ikoner)) {
+                    $ud['ikoner'] = $ikoner;
+                }
+            }
             if (is_int($d['markering'] ?? null) && $d['markering'] >= 0 && $d['markering'] < count($x)) {
                 $ud['markering'] = $d['markering'];
             }
@@ -352,6 +361,10 @@ function dashboard_fliser(array $fliser): never
         $data = ($f['data'])($bruger, $trin === false ? 0 : $trin);
         if (!is_array($data)) {
             throw new UnexpectedValueException('data skal returnere et array');
+        }
+        // Et trin må vises som en anden type end flisens egen (fx graf på forsiden og liste ved tryk)
+        if (in_array($data['type'] ?? null, DASHBOARD_TYPER, true)) {
+            $type = $data['type'];
         }
         // type med i svaret, så et åbent dashboard tegner rigtigt, hvis projektet har skiftet flisens type
         dashboard_json(200, ['ok' => true, 'tid' => time(), 'type' => $type, 'data' => dashboard_normaliser($type, $data)]);
