@@ -224,7 +224,7 @@ body.nat { filter:brightness(.35); }
 .flise.s-ok { border-left-color:var(--ok); } .flise.s-advarsel { border-left-color:var(--advarsel); } .flise.s-fejl { border-left-color:var(--fejl); }
 .hoved { display:flex; justify-content:space-between; align-items:baseline; gap:8px; font-size:15px; color:var(--svag); min-width:0; }
 .hoved .titel { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-weight:600; letter-spacing:.01em; }
-.hoved .kilde { font-size:12px; white-space:nowrap; opacity:.7; font-variant-numeric:tabular-nums; }
+.hoved .kilde { margin-left:auto; font-size:12px; white-space:nowrap; opacity:.7; font-variant-numeric:tabular-nums; }
 .hoved .kilde .navn:not(:empty) + .tid::before { content:" · "; }
 .hoved .kilde .tid { opacity:.75; }
 .flise[data-str="1x1"] .hoved .kilde .navn { display:none; }   /* i en lille flise kun tiden */
@@ -287,11 +287,12 @@ body.nat { filter:brightness(.35); }
 .bknap.kunikon { padding:12px 18px; min-width:56px; min-height:48px; justify-content:center; }
 .bknap.kunikon .ikon { width:24px; height:24px; }
 .bknap .tryk { font-size:15px; }
-.hurtigknap { position:absolute; right:10px; bottom:10px; background:var(--kant); min-width:48px; min-height:44px; padding:10px 12px; }
+.hoved .hurtigknap { align-self:center; flex:none; margin:-8px -8px -8px 2px; background:var(--kant); min-width:44px; min-height:36px; padding:6px 10px; }
+.hoved .hurtigknap .ikon { width:20px; height:20px; }
 .betjent .hurtigknap, .redigerer .hurtigknap { display:none; }
 .hurtigknap.arbejder .ikon { animation:drej 1s linear infinite; }
 @keyframes drej { to { transform:rotate(360deg); } }
-.hurtigbesked { position:absolute; left:16px; right:70px; bottom:14px; font-size:14px; color:var(--svag); background:var(--flise); opacity:0; transition:opacity .2s; pointer-events:none; }
+.hurtigbesked { position:absolute; left:16px; right:16px; bottom:12px; font-size:14px; color:var(--svag); background:var(--flise); opacity:0; transition:opacity .2s; pointer-events:none; }
 .hurtigbesked.vis { opacity:1; }
 .hurtigbesked.fejl { color:var(--fejl); }
 .bknap.bekraeft { background:var(--advarsel); color:#111; }
@@ -664,7 +665,8 @@ async function projektFlise(boks, f) {
             } catch (err) { vis('Ingen forbindelse. Prøv igen.', true); }
             k.disabled = false; k.classList.remove('arbejder');
         });
-        boks.append(k, besked);
+        boks.querySelector('.hoved').append(k);   // øverst til højre i flisens hoved, efter kilde og tid
+        boks.append(besked);
     }
     if (info.betjening) {
         boks.classList.add('kan-bladres');
